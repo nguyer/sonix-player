@@ -2,6 +2,7 @@
 #include "streamturn.h"
 #include "src/system/audio/audio.h"
 #include "subsoniccatalog.h"
+#include "subsonicprogress.h"
 #include "subsoniccache.h"
 #include "subsonicart.h"
 #include "src/system/library/libraryremote.h"
@@ -17,12 +18,16 @@ bool subsoniccatalog_busy(void) { return atomic_load(&syncing); }
 static int sync_covers(subsonic_client_t *c, const char *root, const char *source, const atomic_bool *cancel) {
 	char ids[50][128];
 	int offset = 0, missing = 0;
+    int total=library_remote_cover_count(source);
+    if(total<0)return -1;
+    subsonicprogress_report(SUBSONIC_PROGRESS_ARTWORK,0,total);
 	for (;;) {
 		int count = library_remote_covers(source, offset, ids, 50);
 		if (count < 0) return -1;
 		for (int i = 0; i < count; ++i) {
 			if (atomic_load(cancel)) return -1;
 			if (!subsonicart_fetch(c, ids[i], root)) ++missing;
+            subsonicprogress_report(SUBSONIC_PROGRESS_ARTWORK,offset+i+1,total);
 		}
 		offset += count;
 		if (count < 50) break;
@@ -42,6 +47,7 @@ int subsoniccatalog_sync(subsonic_client_t *c, const char *root, const atomic_bo
 	subsonic_song_t *songs = calloc(50, sizeof(*songs));
 	library_remote_track_t *rows = calloc(50, sizeof(*rows));
 	int total = 0;
+    subsonicprogress_report(SUBSONIC_PROGRESS_CATALOG,0,0);
 	if (!songs || !rows) { snprintf(c->error,sizeof(c->error),"%s",tr("navidrome_not_enough_memory_to_sync_the_library")); total = -1; }
 	while (total >= 0) {
 		if (atomic_load(cancel)) { snprintf(c->error,sizeof(c->error),"%s",tr("navidrome_library_sync_cancelled")); total = -1; break; }
@@ -60,9 +66,11 @@ int subsoniccatalog_sync(subsonic_client_t *c, const char *root, const atomic_bo
 			total = -1; break;
 		}
 		total += count;
+        subsonicprogress_report(SUBSONIC_PROGRESS_CATALOG,total,0);
         if(count<50){
          fetch_ms=catalog_millis()-began;long long phase=catalog_millis();
          int missing=sync_covers(c,root,source,cancel);art_ms=catalog_millis()-phase;phase=catalog_millis();
+         subsonicprogress_report(SUBSONIC_PROGRESS_LIBRARY,0,0);
          bool published=missing>=0 && !atomic_load(cancel) && library_remote_publish(source);
          publish_ms=catalog_millis()-phase;phase=catalog_millis();
          if(!published){snprintf(c->error,sizeof(c->error),"%s",tr("navidrome_library_sync_was_interrupted_the_previous_catalog_is_unchanged"));total=-1;}

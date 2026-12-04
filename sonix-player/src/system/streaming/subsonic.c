@@ -8,6 +8,9 @@
 #include <unistd.h>
 #include <strings.h>
 #include <pthread.h>
+#include <time.h>
+#include <limits.h>
+#include "src/system/net/wifi.h"
 #include <sys/statvfs.h>
 #include "src/system/core/json.h"
 #include "src/system/core/md5.h"
@@ -20,7 +23,11 @@ unsigned subsonic_availability_revision(void){pthread_mutex_lock(&availability_l
 static void (*availability_notify)(void);
 void subsonic_set_availability_notify(void (*notify)(void)){pthread_mutex_lock(&availability_lock);availability_notify=notify;pthread_mutex_unlock(&availability_lock);}
 static void notify_availability(void){pthread_mutex_lock(&availability_lock);void (*notify)(void)=availability_notify;pthread_mutex_unlock(&availability_lock);if(notify)notify();}
+#ifdef HOST_BUILD
 static bool network_available=true;
+#else
+static bool network_available=false;
+#endif
 void subsonic_forget_server(const char *server,const char *username) {
  pthread_mutex_lock(&availability_lock);
  for(int i=0;i<4;++i)if(!strcmp(servers[i].server,server) && !strcmp(servers[i].username,username))servers[i].available=false;
@@ -76,6 +83,7 @@ static void transfer_end(http_stream_t *stream) {
 	transfer_busy = false;
 	pthread_mutex_unlock(&transfer_lock);
 	http_stream_close(stream);
+    wifi_bulk_transfer_end();
 }
 
 static bool fail(subsonic_client_t *c, const char *message) {
@@ -266,6 +274,10 @@ bool subsonic_download(subsonic_client_t *c,const char *id,const char *path) {
  return subsonic_download_limited(c,id,path,512LL*1024*1024,0,NULL);
 }
 
+static long long download_millis(void) {
+    struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);
+    return (long long)t.tv_sec*1000+t.tv_nsec/1000000;
+}
 bool subsonic_download_limited(subsonic_client_t *c,const char *id,const char *path,
  long long allowance,long long reserve,const atomic_bool *cancel) {
 	if (!id || !*id || strlen(id) >= 128 || !path || !*path)
@@ -283,6 +295,8 @@ bool subsonic_download_limited(subsonic_client_t *c,const char *id,const char *p
 	transfer_busy = true;
 	transfer_cancelled = false;
 	pthread_mutex_unlock(&transfer_lock);
+    wifi_bulk_transfer_begin();
+    long long began=download_millis();
 	http_stream_t stream;
 	if (!http_stream_post_open(&stream, url, form, 15)) {
 		note_server(c,false);
@@ -290,6 +304,7 @@ bool subsonic_download_limited(subsonic_client_t *c,const char *id,const char *p
 		return fail(c, tr("navidrome_cannot_download_the_song_check_access_and_use_the_final_server_url"));
 	}
 	note_server(c,true);
+    long long connected_at=download_millis();
 	pthread_mutex_lock(&transfer_lock);
 	active_stream = &stream;
 	bool cancelled = transfer_cancelled;
@@ -308,9 +323,9 @@ bool subsonic_download_limited(subsonic_client_t *c,const char *id,const char *p
   long long available=(long long)space.f_bavail*(long long)space.f_frsize-reserve;
   if(available<budget)budget=available;
  }
- const long max_bytes=(long)(budget<512LL*1024*1024?budget:512LL*1024*1024);
+ const long long max_bytes=budget;
  if(max_bytes<=0){transfer_end(&stream);return fail(c,tr("navidrome_offline_storage_limit_or_free_space_reserve_reached"));}
-	if (cancelled || !audio || stream.content_length < 0 || stream.content_length > max_bytes) {
+	if (cancelled || !audio || stream.content_length64 < 0 || stream.content_length64 > max_bytes) {
 		transfer_end(&stream);
 		return fail(c, tr("navidrome_song_exceeds_the_download_storage_limit_or_the_server_returned_an"));
 	}
@@ -318,34 +333,41 @@ bool subsonic_download_limited(subsonic_client_t *c,const char *id,const char *p
 	if (fd < 0) { transfer_end(&stream); return fail(c, tr("navidrome_cannot_create_the_song_cache_file")); }
 	FILE *file = fdopen(fd, "wb");
 	if (!file) { close(fd); unlink(path); transfer_end(&stream); return fail(c, tr("navidrome_cannot_open_the_song_cache_file")); }
-	char buffer[16384];
-	long total = 0;
+    // Coalesce small socket/TLS reads into larger SD writes.
+    char buffer[64*1024];
+    setvbuf(file,NULL,_IOFBF,sizeof(buffer));
+    long long next_space_check=1024*1024;
+	long long total = 0;
 	bool ok = true;
 	for (;;) {
-		if (stream.content_length && total == stream.content_length) break;
+		if (stream.content_length64 && total == stream.content_length64) break;
 		pthread_mutex_lock(&transfer_lock);
 		cancelled = transfer_cancelled;
 		pthread_mutex_unlock(&transfer_lock);
   if(cancel && atomic_load(cancel))cancelled=true;
   if (cancelled) { ok = false; break; }
-  if(reserve>0 && total%(1024*1024)<(long)sizeof(buffer)){
+  if(reserve>0 && total>=next_space_check){
    if(statvfs(parent,&space)!=0 || (long long)space.f_bavail*(long long)space.f_frsize<reserve+(long long)sizeof(buffer)){ok=false;break;}
+   next_space_check=total>LLONG_MAX-1024*1024?LLONG_MAX:total+1024*1024;
   }
 		int n = http_stream_read(&stream, buffer, sizeof(buffer));
-		if (n == 0) { if(stream.content_length && total!=stream.content_length)note_server(c,false); break; }
+		if (n == 0) { if(stream.content_length64 && total!=stream.content_length64)note_server(c,false); break; }
 		if (n < 0) { if(!cancelled && !(cancel && atomic_load(cancel)))note_server(c,false); ok=false;break; }
         if (total > max_bytes - n) { ok = false; break; }
-		if (stream.content_length && n > stream.content_length - total) { ok = false; break; }
+		if (stream.content_length64 && n > stream.content_length64 - total) { ok = false; break; }
 		if (fwrite(buffer, 1, (size_t)n, file) != (size_t)n) { ok = false; break; }
 		total += n;
 	}
-	if (!total || (stream.content_length && total != stream.content_length)) ok = false;
+	if (!total || (stream.content_length64 && total != stream.content_length64)) ok = false;
 	if (fclose(file) != 0) ok = false;
 	pthread_mutex_lock(&transfer_lock);
 	if (transfer_cancelled) ok = false;
 	pthread_mutex_unlock(&transfer_lock);
 	transfer_end(&stream);
 	if (!ok) { unlink(path); return fail(c, tr("navidrome_song_download_was_interrupted_or_storage_is_full_try_again")); }
+    long long elapsed=download_millis()-began;
+    fprintf(stderr,"Navidrome download: %lld bytes, %lld ms (%lld KiB/s), connection %lld ms\n",
+        total,elapsed,(long long)total*1000/(elapsed>0?elapsed:1)/1024,connected_at-began);
 	return true;
 }
 

@@ -2,6 +2,7 @@
 #include "subsonicart.h"
 #include "src/system/library/libraryremote.h"
 #include "subsonicoffline.h"
+#include "src/system/core/utils.h"
 #include "subsoniccache.h"
 #include "subsoniccatalog.h"
 #include "subsonicplaylistapi.h"
@@ -18,6 +19,7 @@
 #include <unistd.h>
 #include <dirent.h>
 #include <errno.h>
+#include <limits.h>
 
 static atomic_bool running,cancelled,interrupted,yielding,transferring;
 static atomic_uint yield_serial,revision;
@@ -30,6 +32,11 @@ void subsonicoffline_set_notify(void (*notify)(void)){pthread_mutex_lock(&status
 static void notify_job(void){pthread_mutex_lock(&status_lock);void (*notify)(void)=job_notify;pthread_mutex_unlock(&status_lock);if(notify)notify();}
 static void message(const char *text) {pthread_mutex_lock(&status_lock);snprintf(status.message,sizeof(status.message),"%s",text);pthread_mutex_unlock(&status_lock);notify_job();}
 void subsonicoffline_status(subsonic_offline_status_t *out){pthread_mutex_lock(&status_lock);*out=status;pthread_mutex_unlock(&status_lock);out->running=atomic_load(&running);}
+void subsonicoffline_acknowledge_result(void){
+ pthread_mutex_lock(&status_lock);
+ if(!atomic_load(&running))status.result=SUBSONIC_OFFLINE_PENDING;
+ pthread_mutex_unlock(&status_lock);
+}
 bool subsonicoffline_busy(void){return atomic_load(&running);}
 void subsonicoffline_cancel(void){atomic_store(&cancelled,true);atomic_store(&interrupted,true);if(atomic_load(&transferring))subsonic_download_cancel();}
 void subsonicoffline_yield_begin(void){atomic_fetch_add(&yield_serial,1);atomic_store(&yielding,true);atomic_store(&interrupted,true);if(atomic_load(&transferring))subsonic_download_cancel();}
@@ -90,6 +97,7 @@ static void cleanup(job_t *job){
 }
 static long long offline_millis(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return (long long)t.tv_sec*1000+t.tv_nsec/1000000;}
 static void *worker(void *arg){
+ thread_be_low_priority("Navidrome offline sync");
  job_t *job=arg;bool ok=true;long long began=offline_millis();int cached=0,fetches=0;
  message(job->refresh?tr("navidrome_refreshing_navidrome_catalog"):tr("navidrome_checking_offline_downloads"));
  if(job->refresh && subsoniccatalog_sync(&job->client,job->root,&cancelled)<0)ok=false;
@@ -101,8 +109,9 @@ static void *worker(void *arg){
  // Reconcile actual storage before enforcing the budget. Unpinned cached files
  // are promoted only after their size fits, rather than silently exceeding it.
  int total=0;
- for(int offset=0;;offset+=20){
-  offline_file_t files[20];int n=library_offline_files(job->source,offset,files,20);if(n<0){ok=false;break;}
+ for(int offset=0;ok;offset+=20){
+  offline_file_t files[20];int n=library_offline_files(job->source,offset,files,20);
+  if(n<0){ok=false;message(tr("navidrome_cannot_prepare_offline_sync_previous_downloads_were_kept"));break;}
   for(int i=0;i<n;++i){
    if(files[i].wanted)++total;
    if(files[i].bytes>0){
@@ -117,12 +126,13 @@ static void *worker(void *arg){
  if(ok && job->options.cleanup)cleanup(job);
  long long used=library_offline_bytes(job->source);
  for(int offset=0;ok && !atomic_load(&cancelled);offset+=20){
-  offline_file_t files[20];int n=library_offline_files(job->source,offset,files,20);if(n<0){ok=false;break;}
+  offline_file_t files[20];int n=library_offline_files(job->source,offset,files,20);
+  if(n<0){ok=false;message(tr("navidrome_cannot_prepare_offline_sync_previous_downloads_were_kept"));break;}
   for(int i=0;ok && i<n && !atomic_load(&cancelled);++i)if(files[i].wanted){
    if(!files[i].catalog_present){ok=false;message(tr("navidrome_catalog_changed_during_offline_sync_try_again"));break;}
    struct stat st;bool valid=owned(job,&files[i],&st);
    bool force=valid && files[i].bytes>0 && files[i].remote_bytes>0 && files[i].stamp!=files[i].remote_bytes;
-   long long allowance=job->options.max_bytes?job->options.max_bytes-used+files[i].bytes:512LL*1024*1024;
+   long long allowance=job->options.max_bytes?job->options.max_bytes-used+files[i].bytes:LLONG_MAX;
    if((valid && !force && job->options.max_bytes && used-files[i].bytes+st.st_size>job->options.max_bytes) ||
     (!valid && allowance<=0) || (files[i].remote_bytes>0 && (!valid || force) && files[i].remote_bytes>allowance)){
     message(tr("navidrome_offline_storage_limit_reached_existing_downloads_were_kept"));ok=false;break;
@@ -150,7 +160,10 @@ static void *worker(void *arg){
     ++fetches;
     fetched=subsoniccache_fetch_offline(&job->client,&track.song,job->root,path,sizeof(path),allowance,job->options.reserve_bytes,force,&interrupted);
     atomic_store(&transferring,false);streamturn_release();
-    if(!fetched && serial==atomic_load(&yield_serial)){ok=false;message(job->client.error);break;}
+    if(!fetched && serial==atomic_load(&yield_serial)){
+     ok=false;message(job->client.error);
+     fprintf(stderr,"Navidrome offline track failed: %.210s; %s\n",track.song.title,job->client.error);break;
+    }
    }
    if(fetched){
     if(stat(path,&st)!=0 || !pin(path) || !library_offline_note(job->source,files[i].id,st.st_size,track.song.size_bytes,2)){ok=false;message(tr("navidrome_cannot_record_offline_download_try_again"));break;}
@@ -163,6 +176,14 @@ static void *worker(void *arg){
  if(atomic_load(&cancelled))message(tr("navidrome_offline_sync_stopped_completed_downloads_were_kept"));
  else if(ok){library_offline_complete(job->source,time(NULL));message(tr("navidrome_offline_sync_complete"));}
 finished:
+ pthread_mutex_lock(&status_lock);
+ status.result=atomic_load(&cancelled)?SUBSONIC_OFFLINE_STOPPED:
+     ok?SUBSONIC_OFFLINE_COMPLETE:SUBSONIC_OFFLINE_FAILED;
+ subsonic_offline_status_t final=status;
+ pthread_mutex_unlock(&status_lock);
+ fprintf(stderr,"Navidrome offline result: %s; %d/%d tracks, %lld bytes; limit %lld, reserve %lld\n",
+     final.message,final.done,final.total,final.bytes,
+     (long long)job->options.max_bytes,(long long)job->options.reserve_bytes);
  fprintf(stderr,"Navidrome offline sync: %d cached, %d fetch/promote operations, %lld ms%s\n",cached,fetches,offline_millis()-began,atomic_load(&cancelled)?" (cancelled)":"");
  subsonic_client_clear(&job->client);free(job);atomic_fetch_add(&revision,1);atomic_store(&running,false);notify_job();return NULL;
 }

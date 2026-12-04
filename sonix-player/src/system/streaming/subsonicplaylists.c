@@ -1,5 +1,6 @@
 #include "src/system/core/lang.h"
 #include "subsonicplaylists.h"
+#include "subsonicprogress.h"
 #include "subsonicplaylistapi.h"
 #include "subsoniccache.h"
 #include "src/system/library/library.h"
@@ -114,6 +115,7 @@ static int sync_playlists(subsonic_client_t *c,const atomic_bool *cancel,bool pe
 	subsonic_playlist_t *remote=NULL;library_playlist_link_t *links=NULL;
 	int n=subsonic_playlists(c,&remote), linked=library_playlist_links(source,&links), done=0;
 	bool ok=n>=0 && linked>=0,all_ok=true;
+    if(!pending_only)subsonicprogress_report(SUBSONIC_PROGRESS_PLAYLISTS,0,n>0?n:0);
 	char first_error[256]="";
 	for(int i=0;ok && i<n;++i) {
 		if(atomic_load(cancel)){ok=false;break;}
@@ -126,6 +128,7 @@ static int sync_playlists(subsonic_client_t *c,const atomic_bool *cancel,bool pe
    if(!first_error[0])snprintf(first_error,sizeof(first_error),"%s",c->error);
    c->error[0]=0;
   } else {ok=one;if(ok)++done;}
+        if(!pending_only)subsonicprogress_report(SUBSONIC_PROGRESS_PLAYLISTS,i+1,n);
 	}
 	for(int i=0;ok && i<linked;++i) {
 		bool found=false;for(int j=0;j<n;++j) if(!strcmp(links[i].id,remote[j].id))found=true;

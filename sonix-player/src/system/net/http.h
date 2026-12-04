@@ -2,6 +2,7 @@
 #define HTTP_H
 
 #include <stdbool.h>
+#include <stdint.h>
 #include <stddef.h>
 
 // A very small HTTP/1.1 client.
@@ -139,6 +140,9 @@ typedef struct {
 
 	// Content-Length, or 0 when the server does not send it -- always the case
 	// for a radio station, and almost never for a downloaded file.
+    // Full length for large-file downloaders, including on the 32-bit device.
+    int64_t content_length64;
+    // Legacy consumers use long; saturated at LONG_MAX instead of overflowing.
 	long content_length;
 
 	// Body bytes already read while parsing the headers. The first read has

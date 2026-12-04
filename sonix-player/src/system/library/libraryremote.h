@@ -25,6 +25,7 @@ bool library_remote_forget(const char *source);
 int library_remote_count(const char *source);
 // Unique cover IDs for a staged catalog, with album-ID fallback.
 int library_remote_art_ids(const char *source,int offset,char ids[][128],int capacity);
+int library_remote_cover_count(const char *source);
 int library_remote_covers(const char *source, int offset, char ids[][128], int capacity);
 
 typedef struct {

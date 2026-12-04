@@ -57,6 +57,7 @@ bool http_request(const char *url, const http_req_t *req, char **out, size_t *le
 }
 
 int main(void) {
+    subsonic_set_network_available(true);
 	subsonic_client_t c;
 	assert(!subsonic_client_init(&c, "ftp://music.example", "u", "p"));
 	assert(!subsonic_client_init(&c, "https://u:p@music.example", "u", "p"));

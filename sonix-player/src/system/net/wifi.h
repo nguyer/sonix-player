@@ -112,6 +112,9 @@ bool wifi_interface_address(char *out, size_t size);
 // Each poll is a fork of the whole player; on one core they come out of the
 // transfer's throughput. Costs a few seconds of lag on the signal bars.
 void wifi_set_status_poll_slow(bool slow);
+// Paired bulk-download holds, independent of the Wi-Fi transfer page's setting.
+void wifi_bulk_transfer_begin(void);
+void wifi_bulk_transfer_end(void);
 
 // Kicks a scan. Results land in the list a few seconds later; the page watches
 // wifi_networks_serial() to know when to redraw.

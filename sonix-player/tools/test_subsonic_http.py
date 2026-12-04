@@ -18,7 +18,7 @@ with wave.open(audio_buffer, "wb") as wav:
     wav.setnchannels(1)
     wav.setsampwidth(2)
     wav.setframerate(44100)
-    wav.writeframes(b"\x00\x00" * 44100)
+    wav.writeframes(b"\x00\x00" * 44100 * 14)
 audio_bytes = audio_buffer.getvalue()
 download_count = 0
 
@@ -75,7 +75,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "application/json" if song_id == "api-error" else "audio/wav")
                 length = len(payload) + 100 if song_id == "truncated" else len(payload)
                 if song_id == "oversized":
-                    length = 512 * 1024 * 1024 + 1
+                    length = 3 * 1024 * 1024 * 1024 + 1
                     payload = b""
                 self.send_header("Content-Length", str(length))
                 self.end_headers()
@@ -115,7 +115,7 @@ with tempfile.TemporaryDirectory(prefix="sonix-http-test-") as directory:
         "src/system/streaming/subsoniccache.c",
         "src/system/core/json.c", "src/system/core/md5.c",
         "src/system/net/http.c", "src/system/net/tls.c",
-        "-pthread", "-ldl", "-o", executable,
+        "-pthread", "-ldl", "-Wl,--wrap=opendir", "-Wl,--wrap=statvfs", "-Wl,--wrap=http_stream_read", "-o", executable,
     ], cwd=root, check=True)
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     worker = threading.Thread(target=server.serve_forever, daemon=True)
@@ -124,10 +124,10 @@ with tempfile.TemporaryDirectory(prefix="sonix-http-test-") as directory:
         subprocess.run([executable, f"http://127.0.0.1:{server.server_port}/navidrome", directory],
                        check=True, timeout=30)
         assert not errors, errors
-        assert len(seen_salts) == 11
-        assert download_count == 5
+        assert len(seen_salts) == 13
+        assert download_count == 7
         cached = list(Path(directory).glob(".local/subsonic-cache/*.wav"))
-        assert len(cached) == 2
+        assert len(cached) == 3
         assert all(path.read_bytes() == audio_bytes for path in cached)
         assert not list(Path(directory).glob(".local/subsonic-cache/*.part"))
     finally:

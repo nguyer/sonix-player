@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -68,9 +69,15 @@
 // and on one core, a page-table copy of the player every two seconds is time
 // the transfer is not getting. The status bar's signal bars lag by a few
 // seconds while a transfer runs, and that is the whole cost.
-static bool g_poll_slow;
+static atomic_bool g_poll_slow;
+static atomic_uint g_bulk_transfers;
 
-void wifi_set_status_poll_slow(bool slow) { g_poll_slow = slow; }
+void wifi_set_status_poll_slow(bool slow) { atomic_store(&g_poll_slow,slow); }
+void wifi_bulk_transfer_begin(void) { atomic_fetch_add(&g_bulk_transfers,1); }
+void wifi_bulk_transfer_end(void) {
+    unsigned count=atomic_load(&g_bulk_transfers);
+    while(count && !atomic_compare_exchange_weak(&g_bulk_transfers,&count,count-1)) {}
+}
 
 // A DHCP attempt is not retried more often than this, so an access point that
 // hands out no lease does not turn into a fork loop.
@@ -1372,7 +1379,7 @@ static void *wifi_worker(void *arg) {
 		}
 
 		uint32_t poll_period =
-			(power_screen_is_on() && !g_poll_slow) ? STATUS_POLL_MS : STATUS_POLL_STANDBY_MS;
+			(power_screen_is_on() && !atomic_load(&g_poll_slow) && !atomic_load(&g_bulk_transfers)) ? STATUS_POLL_MS : STATUS_POLL_STANDBY_MS;
 		if (enabled && (uint32_t)(now_ms() - last_poll) >= poll_period) {
 			last_poll = now_ms();
 			poll_status();

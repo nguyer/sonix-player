@@ -24,6 +24,8 @@
 #include "src/system/streaming/subsonicaccount.h"
 #include "src/system/streaming/subsoniccleanup.h"
 #include "src/system/streaming/subsoniccatalog.h"
+#include "src/system/streaming/subsonicprogress.h"
+#include "src/system/core/utils.h"
 #include "src/system/streaming/subsonicoffline.h"
 #include "src/system/streaming/subsonicavailability.h"
 #include "src/system/library/libraryoffline.h"
@@ -39,7 +41,7 @@
 #include <time.h>
 
 lv_obj_t *subsonic_screen;
-static lv_obj_t *home, *editor, *field, *edit_title, *remove_connection_icon;
+static lv_obj_t *home, *editor, *field, *edit_title, *remove_connection_icon, *sync_progress_label;
 static unsigned download_revision;
 unsigned subsonicpage_download_revision(void){return download_revision+subsonicoffline_revision();}
 void subsonicpage_downloads_changed(void){++download_revision;subsonicavailability_invalidate();topbar_refresh_navidrome();medialist_notify_availability();}
@@ -75,6 +77,7 @@ typedef struct {
 	bool login;
 	bool play;
 	bool sync, resume_queue;
+    bool catalog_changed;
 	bool playlists;
 	bool background;
 	bool probe;
@@ -94,6 +97,9 @@ static request_t *completed;
 
 static void rebuild_home(void);
 static void maybe_connect(void);
+static void update_sync_progress(void);
+static void sync_progress_event(void *unused){(void)unused;update_sync_progress();}
+static void queue_sync_progress(void){gui_post_coalesced(sync_progress_event,NULL);}
 static void request_ready(void *unused);
 static void availability_event(void *unused);
 static void offline_event(void *unused);
@@ -145,11 +151,13 @@ static bool temporary_playback(void){
 }
 
 static int sync_all(request_t *r) {
+ unsigned before=library_revision(LIBRARY_LIST_TRACKS);
  int count=subsoniccatalog_sync(&r->client,r->root,&play_cancelled);
  if(count<0 || atomic_load(&play_cancelled))return -1;
- struct timespec before,after;clock_gettime(CLOCK_MONOTONIC,&before);
+ r->catalog_changed=before!=library_revision(LIBRARY_LIST_TRACKS);
+ struct timespec playlist_began,after;clock_gettime(CLOCK_MONOTONIC,&playlist_began);
  int lists=subsonicplaylists_sync(&r->client,&play_cancelled);clock_gettime(CLOCK_MONOTONIC,&after);
- fprintf(stderr,"Navidrome playlist sync: %d playlists, %lld ms\n",lists,(long long)(after.tv_sec-before.tv_sec)*1000+(after.tv_nsec-before.tv_nsec)/1000000);
+ fprintf(stderr,"Navidrome playlist sync: %d playlists, %lld ms\n",lists,(long long)(after.tv_sec-playlist_began.tv_sec)*1000+(after.tv_nsec-playlist_began.tv_nsec)/1000000);
  if(lists<0)return -1;
  return count;
 }
@@ -162,7 +170,8 @@ static bool fetch_playback(request_t *r){
 }
 static void *request_worker(void *arg) {
 	request_t *r = arg;
-    if(r->login){const char *root=music_storage_root();if(root){char keep[512];audio_get_current_file(keep,sizeof(keep));subsoniccache_cleanup_temporary(&r->client,root,audio_get_status()==AUDIO_STATUS_STOPPED?NULL:keep);}}
+    if(!r->play)thread_be_low_priority("Navidrome sync");
+    if(r->login || r->probe){const char *root=music_storage_root();if(root){char keep[512];audio_get_current_file(keep,sizeof(keep));subsoniccache_cleanup_temporary(&r->client,root,audio_get_status()==AUDIO_STATUS_STOPPED?NULL:keep);}}
 	if(r->play)subsonicoffline_yield_begin();
 	if (r->play) streamturn_acquire();
 
@@ -255,7 +264,7 @@ static void consume_result(void) {
             if(subsonicoffline_start(&account,r->root,false))
                 snprintf(message,sizeof(message),"%s",tr("navidrome_catalog_and_playlists_synced_downloading_offline_music"));
             else snprintf(message,sizeof(message),"%s",tr("navidrome_catalog_and_playlists_synced_offline_downloads_are_waiting_check"));
-        } else library_reorganize();
+        } else if(r->catalog_changed)library_reorganize();
 	} else if (r->play) {
         remember_temporary(&r->client,r->root,r->path);
 		bool foreground = r->resume_queue || lv_screen_active() == subsonic_screen;
@@ -285,10 +294,18 @@ static void consume_result(void) {
 static void request_ready(void *unused){(void)unused;consume_result();maybe_connect();if(!busy)prepare_waiting();}
 static void availability_event(void *unused){
  (void)unused;medialist_notify_availability();
+ maybe_connect();
+ if(!busy)offline_and_probe_tick();
 }
 static void offline_event(void *unused){
  (void)unused;
- subsonicpage_downloads_changed();rebuild_home();subsonicofflinepage_notify();
+ subsonic_offline_status_t status;subsonicoffline_status(&status);
+ static bool was_running,was_removing;
+ bool transition=status.running!=was_running || status.removing!=was_removing;
+ was_running=status.running;was_removing=status.removing;
+ subsonicpage_downloads_changed();
+ if(transition)rebuild_home();else update_sync_progress();
+ subsonicofflinepage_notify();
  maybe_connect();
  if(!busy)prepare_waiting();
 }
@@ -304,6 +321,7 @@ static void start_pending_cleanup(void){
 static void maintenance_tick(lv_timer_t *timer){
  (void)timer;
  discard_finished_temporary();
+ maybe_connect();
  if(!busy)prepare_waiting();
  if(!busy)start_pending_cleanup();
  if(!busy)auto_sync_playlists();
@@ -336,9 +354,13 @@ static void start_request(bool login) {
 }
 
 static void submit_request(request_t *r) {
+    if(r->sync)subsonicoffline_acknowledge_result();
 	busy = true;
 	busy_play = r->play;
 	busy_sync = r->sync || r->playlists || r->prune || r->remove_connection;
+    if(busy_sync)
+        subsonicprogress_report(r->sync?SUBSONIC_PROGRESS_CATALOG:
+            r->playlists?SUBSONIC_PROGRESS_PLAYLISTS:SUBSONIC_PROGRESS_LIBRARY,0,0);
     topbar_refresh_navidrome();
 	atomic_store(&play_cancelled, false);
 	pthread_t thread;
@@ -468,7 +490,7 @@ static bool connection_ready(void) {
   !strcmp(username,account.username) && !strcmp(password,account.password);
 }
 static void maybe_connect(void) {
- if(!login_pending || busy || subsonicoffline_busy())return;
+ if(!login_pending || busy || subsonicoffline_busy() || !subsonic_network_available())return;
  login_pending=false;
  if(server[0] && username[0] && password[0])start_request(true);
 }
@@ -722,7 +744,44 @@ static void sync_controls(bool ready){
   lv_obj_add_event_cb(slider,refresh_cb,LV_EVENT_ALL,NULL);
  }
 }
+static void update_sync_progress(void) {
+ if(!sync_progress_label)return;
+ subsonic_offline_status_t offline;subsonicoffline_status(&offline);
+ char source[33];subsoniccache_source(&account,source);
+ bool stopped=!offline.running && !busy_sync && !busy_play &&
+  !strcmp(source,offline.source) &&
+  (offline.result==SUBSONIC_OFFLINE_FAILED || offline.result==SUBSONIC_OFFLINE_STOPPED);
+ bool show=busy_sync || busy_play || (offline.running && !offline.removing) || stopped;
+ lv_obj_set_hidden(sync_progress_label,!show);
+ if(!show)return;
+ char text[640],count[128];
+ int done=0,total=0;const char *phase=NULL;
+ if((offline.running && !offline.removing) || stopped) {
+  done=offline.done;total=offline.total;
+  phase=offline.message[0]?offline.message:tr("navidrome_checking_offline_downloads");
+ } else if(busy_play) {
+  lv_label_set_text(sync_progress_label,tr("navidrome_downloading_song_before_playback"));return;
+ } else {
+  subsonic_progress_t progress;subsonicprogress_get(&progress);
+  done=progress.done;total=progress.total;
+  if(progress.phase==SUBSONIC_PROGRESS_CATALOG) {
+   snprintf(text,sizeof(text),tr("navidrome_sync_catalog_progress"),done);
+   lv_label_set_text(sync_progress_label,text);return;
+  }
+  if(progress.phase==SUBSONIC_PROGRESS_LIBRARY)phase=tr("navidrome_sync_library");
+  else if(progress.phase==SUBSONIC_PROGRESS_ARTWORK)phase=tr("navidrome_sync_artwork");
+  else phase=tr("navidrome_synchronizing_navidrome_playlists");
+ }
+ if(total>0) {
+  if(done>total)done=total;
+  snprintf(count,sizeof(count),tr("navidrome_sync_progress"),done,total,(int)((long long)done*100/total));
+  snprintf(text,sizeof(text),"%s\n%s",phase,count);
+ } else snprintf(text,sizeof(text),"%s",phase);
+ lv_label_set_text(sync_progress_label,text);
+}
+
 static void build_home(void) {
+ sync_progress_label=NULL;
  lv_obj_clean(home);
  lv_obj_t *value;
  settingsrow_add(home,tr("navidrome_server_address"),&value,edit_cb,(void *)(intptr_t)0);
@@ -741,6 +800,12 @@ static void build_home(void) {
  lv_obj_t *sync=lv_obj_get_child(home,-1);
  bool enabled=(ready || syncing) && !(busy && !syncing) && !status.removing;
  lv_obj_set_style_opa(sync,LV_OPA_40,LV_STATE_DISABLED);control_enabled(sync,enabled);
+ sync_progress_label=lv_label_create(home);
+ lv_obj_set_width(sync_progress_label,LV_PCT(100));
+ lv_obj_add_style(sync_progress_label,&theme_style_text_dim,0);
+ lv_obj_set_style_text_font(sync_progress_label,&font_ui_20,0);
+ lv_obj_set_style_text_align(sync_progress_label,LV_TEXT_ALIGN_CENTER,0);
+ update_sync_progress();
 }
 
 static void rebuild_home(void){
@@ -758,11 +823,14 @@ void subsonicpage_init(gui_config_t *cfg) {
  snprintf(message,sizeof(message),"%s",tr("navidrome_enter_your_server_and_account_details"));
  subsonic_set_availability_notify(queue_availability);
  subsonicoffline_set_notify(queue_offline);
+ subsonicprogress_set_notify(queue_sync_progress);
  subsonicavailability_set_notify(queue_availability);
  library_set_change_notify(queue_availability);
 
 #ifndef HOST_BUILD
  wifi_set_connection_callback(network_changed);
+ // The radio can be enabled while association/DHCP is still in progress.
+ network_changed(false);
 #endif
 #ifdef HOST_BUILD
 	if (cfg->sd_root_path && strlen(cfg->sd_root_path) < sizeof(host_storage_root))
@@ -811,5 +879,7 @@ void subsonicpage_init(gui_config_t *cfg) {
 	device_state_add_prepare_cb(prepare_track);
 	theme_register_refresh(rebuild_home);
 	rebuild_home();
-	if (saved_connection) start_request(true);
+    // Saved accounts are validated quietly by the link-driven probe once
+    // Wi-Fi has an address. Never ping during radio bring-up.
+    if(saved_connection && subsonic_network_available())offline_and_probe_tick();
 }

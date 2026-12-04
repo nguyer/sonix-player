@@ -102,8 +102,11 @@ static bool cache_fetch(subsonic_client_t *c,const subsonic_song_t *song,
 	snprintf(part, sizeof(part), "%s.part", target);
 	// Only this single serialized downloader owns .part files in this directory.
 	unlink(part);
-	// Reserve a whole maximum-sized track before writing. No automatic eviction
-	// yet: a sweep must know which files the playback queue still needs.
+    // The offline worker already accounts for its storage budget. Scanning
+    // every existing file before every offline track makes a large batch
+    // quadratic, and the resulting cache size is not used by offline mode.
+    if(!offline) {
+    // No automatic cache eviction: queue entries may still need these files.
 	DIR *d = opendir(dir);
 	if (!d) return fail(c, tr("navidrome_cannot_read_the_music_cache_directory"));
 	long long bytes = 0;
@@ -121,7 +124,8 @@ static bool cache_fetch(subsonic_client_t *c,const subsonic_song_t *song,
   if (stat(file, &st) == 0 && S_ISREG(st.st_mode)) bytes += st.st_size;
 	}
 	closedir(d);
- if(!offline && bytes>512LL*1024*1024)return fail(c,tr("navidrome_song_cache_is_full_remove_old_cached_songs_before_downloading_more"));
+ if(bytes>512LL*1024*1024)return fail(c,tr("navidrome_song_cache_is_full_remove_old_cached_songs_before_downloading_more"));
+    }
  if(offline){if(!subsonic_download_limited(c,song->id,part,allowance,reserve,cancel))return false;}
  else if(!subsonic_download(c,song->id,part))return false;
  char final_tags[544],final_identity[544];

@@ -70,6 +70,7 @@ static const char *const SCHEMA[] = {
 	"CREATE TABLE IF NOT EXISTS REMOTE_STAGE(path TEXT PRIMARY KEY,source TEXT,server TEXT,username TEXT,"
 	"remote_id TEXT,album_id TEXT,title TEXT,artist TEXT,album TEXT,cover_id TEXT,duration INT,track INT,suffix TEXT,"
 	"sortkey TEXT,character TEXT,album_key TEXT,album_artist TEXT,genre TEXT,year INT,disc INT)",
+	"CREATE INDEX IF NOT EXISTS remote_stage_source ON REMOTE_STAGE(source)",
 	"CREATE TABLE IF NOT EXISTS MEDIA_TABLE(id INT,path TEXT COLLATE NOCASE,name TEXT COLLATE NOCASE,"
 	"album TEXT COLLATE NOCASE,artist TEXT COLLATE NOCASE,genre TEXT COLLATE NOCASE,year INT,dis_id INT,ck_id INT,"
 	"has_child_file INT,begin_time INT,end_time INT,cue_id INT,character TEXT COLLATE NOCASE,size INT,"

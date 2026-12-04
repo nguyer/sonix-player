@@ -21,11 +21,17 @@
 #include "src/system/db/sqlite3.h"
 #include "src/gui/streaming/subsonicpage.c"
 
-static atomic_bool measure_unchanged;
+static atomic_bool measure_unchanged,simulate_large_track_failure;
+static atomic_llong large_track_allowance;
 static atomic_uint measured_fetches,measured_notes,measured_sums;
 bool __real_subsoniccache_fetch_offline(subsonic_client_t *,const subsonic_song_t *,const char *,char *,size_t,int64_t,int64_t,bool,const atomic_bool *);
 bool __wrap_subsoniccache_fetch_offline(subsonic_client_t *c,const subsonic_song_t *song,const char *root,char *path,size_t size,int64_t allowance,int64_t reserve,bool force,const atomic_bool *cancel){
  if(atomic_load(&measure_unchanged))atomic_fetch_add(&measured_fetches,1);
+ if(atomic_load(&simulate_large_track_failure) && !strcmp(song->id,"catalog-8")) {
+  atomic_store(&large_track_allowance,allowance);
+  snprintf(c->error,sizeof(c->error),"%s",tr("navidrome_cannot_download_the_song_check_access_and_use_the_final_server_url"));
+  return false;
+ }
  return __real_subsoniccache_fetch_offline(c,song,root,path,size,allowance,reserve,force,cancel);
 }
 bool __real_library_offline_note(const char *,const char *,int64_t,int64_t,int);
@@ -356,6 +362,29 @@ static void test_offline(subsonic_client_t *client,const char *root,const char *
  for(int i=0;i<1000 && subsonicoffline_busy();++i)usleep(10000);
  assert(!subsonicoffline_busy() && access(missing,F_OK)!=0);
  assert(access(files[0].path,F_OK)==0 && access(local,F_OK)==0);
+ // Unlimited must allow a >512 MiB track even after cached tracks have
+ // been counted. Simulate an actual transfer failure to test retained status.
+ char db_path[600];snprintf(db_path,sizeof(db_path),"%s/library.db",root);
+ sqlite3 *fixture=NULL;assert(sqlite3_open(db_path,&fixture)==SQLITE_OK);
+ char *sql=sqlite3_mprintf("UPDATE REMOTE_MEDIA SET file_size=%lld WHERE source=%Q AND remote_id='catalog-8'",
+     3LL*1024*1024*1024+1,source);
+ assert(sql && sqlite3_exec(fixture,sql,NULL,NULL,NULL)==SQLITE_OK);sqlite3_free(sql);sqlite3_close(fixture);
+ opt.max_bytes=0;assert(library_offline_save_options(source,&opt));
+ atomic_store(&simulate_large_track_failure,true);
+ assert(subsonicoffline_start(client,root,false));
+ for(int i=0;i<1000 && subsonicoffline_busy();++i)usleep(10000);
+ atomic_store(&simulate_large_track_failure,false);
+ assert(!subsonicoffline_busy() && atomic_load(&large_track_allowance)>3LL*1024*1024*1024);
+ subsonicoffline_status(&state);
+ assert(state.result==SUBSONIC_OFFLINE_FAILED && state.done==1 && state.total==2);
+ gui_post_drain();rebuild_home();
+ assert(!lv_obj_is_hidden(sync_progress_label));
+ assert(strstr(lv_label_get_text(sync_progress_label),state.message));
+ assert(strstr(lv_label_get_text(sync_progress_label),"1 / 2 - 50%"));
+ assert(sqlite3_open(db_path,&fixture)==SQLITE_OK);
+ sql=sqlite3_mprintf("UPDATE REMOTE_MEDIA SET file_size=0 WHERE source=%Q AND remote_id='catalog-8'",source);
+ assert(sql && sqlite3_exec(fixture,sql,NULL,NULL,NULL)==SQLITE_OK);sqlite3_free(sql);sqlite3_close(fixture);
+ subsonicoffline_acknowledge_result();rebuild_home();assert(lv_obj_is_hidden(sync_progress_label));
  opt.mode=OFFLINE_OFF;assert(library_offline_save_options(source,&opt));
 }
 
@@ -418,6 +447,19 @@ static void test_navidrome_controls(subsonic_client_t *client,gui_config_t *cfg)
  assert(strcmp(invalid.error,"navidrome_use_an_http_or_https_server_address"));
  assert(lang_set("English"));rebuild_home();
  assert(!find_label(home,"Search songs") && !find_label(home,"Disconnect"));
+ assert(sync_progress_label && lv_obj_is_hidden(sync_progress_label));
+ busy_sync=true;rebuild_home();
+ lv_obj_t *progress_label=sync_progress_label;
+ lv_obj_t *sync_button=lv_obj_get_child(home,-2);
+ int progress_scroll=lv_obj_get_scroll_y(home);
+ subsonicprogress_report(SUBSONIC_PROGRESS_ARTWORK,58,281);gui_post_drain();
+ assert(sync_progress_label==progress_label && lv_obj_get_child(home,-2)==sync_button);
+ assert(strstr(lv_label_get_text(progress_label),"58 / 281 - 20%"));
+ assert(lv_obj_get_scroll_y(home)==progress_scroll);
+ assert(lang_set("Español"));update_sync_progress();
+ assert(strstr(lv_label_get_text(progress_label),"Sincronizando 58 / 281 - 20%"));
+ assert(lang_set("English"));busy_sync=false;rebuild_home();
+ assert(lv_obj_is_hidden(sync_progress_label));
  lv_obj_t *label=find_label(home,"Sync");assert(label && lv_obj_check_type(lv_obj_get_parent(label),&lv_button_class));
  assert(!find_label(home,"Remove connection"));
  assert(remove_connection_icon && !lv_obj_is_hidden(remove_connection_icon));
@@ -985,6 +1027,9 @@ int main(int argc, char **argv) {
 	assert(http_get(control, &body, NULL, 1024, 5)); free(body);
 	assert(subsoniccatalog_sync(&client, argv[1], &cancelled) == 51);
 	assert(!client.error[0]);
+    unsigned unchanged_generation=library_revision(LIBRARY_LIST_TRACKS);
+    assert(subsoniccatalog_sync(&client,argv[1],&cancelled)==51);
+    assert(library_revision(LIBRARY_LIST_TRACKS)==unchanged_generation);
 	assert(access(other_path, F_OK) != 0);
 	assert(cover_thumb_load(other_path, false, 96, &thumb)); // artwork invalidates negative thumb
 	cover_free(&thumb);
@@ -1008,9 +1053,17 @@ int main(int argc, char **argv) {
 	// Initialize the real Navidrome UI without a window or audio output. Wrap
 	// only the final playback handoff, so preparation and queue identity are real.
 	gui_config_t cfg = {.screen_width=480,.screen_height=720,.padding=16,.top_bar_height=32,.sd_root_path=argv[1]};
-	subsonicpage_init(&cfg);
-	pump_request();
-	assert(connected); // saved account reauthenticated without password entry
+    subsonic_set_network_available(false);
+    int startup_notices=background_notices;
+    subsonicpage_init(&cfg);
+    gui_post_drain();
+    assert(saved_connection && !busy && !connected);
+    assert(background_notices==startup_notices); // no request while Wi-Fi is still joining
+    subsonic_set_network_available(true);
+    lv_tick_inc(1100);gui_post_drain();offline_and_probe_tick();
+    pump_request();
+    assert(background_notices==startup_notices);
+    assert(connected); // saved account reauthenticated without password entry
 	char local[512]; snprintf(local, sizeof(local), "%s/Local.wav", argv[1]);
 	const char *queue[] = {remote.path, local};
 	playlist_load_paths(queue, 2, 0);

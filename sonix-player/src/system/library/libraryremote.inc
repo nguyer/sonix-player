@@ -107,6 +107,33 @@ bool library_remote_publish(const char *source) {
 	pthread_mutex_lock(&db_lock);
 	bool transaction = db && !scan_running && source && *source && exec("BEGIN");
 	bool ok = transaction;
+    bool changed=true;
+    sqlite3_stmt *difference=NULL;
+    if(ok)ok=sqlite3_prepare_v2(db,
+        "SELECT EXISTS(SELECT * FROM REMOTE_STAGE WHERE source=?1 EXCEPT "
+        "SELECT * FROM REMOTE_MEDIA WHERE source=?1) OR EXISTS("
+        "SELECT * FROM REMOTE_MEDIA WHERE source=?1 EXCEPT "
+        "SELECT * FROM REMOTE_STAGE WHERE source=?1)",-1,&difference,NULL)==SQLITE_OK;
+    if(ok) {
+        sqlite3_bind_text(difference,1,source,-1,SQLITE_TRANSIENT);
+        ok=sqlite3_step(difference)==SQLITE_ROW;
+        if(ok)changed=sqlite3_column_int(difference,0)!=0;
+    }
+    sqlite3_finalize(difference);
+    if(ok && !changed) {
+        sqlite3_stmt *obsolete=NULL;
+        ok=sqlite3_prepare_v2(db,"DELETE FROM REMOTE_REMOVED WHERE source=? AND path IN "
+            "(SELECT path FROM REMOTE_STAGE WHERE source=?1)",-1,&obsolete,NULL)==SQLITE_OK;
+        if(ok){sqlite3_bind_text(obsolete,1,source,-1,SQLITE_TRANSIENT);ok=sqlite3_step(obsolete)==SQLITE_DONE;}
+        sqlite3_finalize(obsolete);
+        sqlite3_stmt *clear=NULL;
+        if(ok)ok=sqlite3_prepare_v2(db,"DELETE FROM REMOTE_STAGE WHERE source=?",-1,&clear,NULL)==SQLITE_OK;
+        if(ok){sqlite3_bind_text(clear,1,source,-1,SQLITE_TRANSIENT);ok=sqlite3_step(clear)==SQLITE_DONE;}
+        sqlite3_finalize(clear);
+        if(ok)ok=exec("COMMIT");
+        if(!ok)exec("ROLLBACK");
+        pthread_mutex_unlock(&db_lock);return ok;
+    }
  const char *sql[] = {
         "DELETE FROM REMOTE_REMOVED WHERE source=? AND path IN(SELECT path FROM REMOTE_STAGE WHERE source=?1)",
         "INSERT OR IGNORE INTO REMOTE_REMOVED SELECT source,path,remote_id FROM REMOTE_MEDIA r WHERE source=? AND NOT EXISTS(SELECT 1 FROM REMOTE_STAGE s WHERE s.source=r.source AND s.path=r.path)",
@@ -171,6 +198,18 @@ int library_remote_count(const char *source) {
 	sqlite3_finalize(s);
 	pthread_mutex_unlock(&db_lock);
 	return count;
+}
+
+int library_remote_cover_count(const char *source) {
+    pthread_mutex_lock(&db_lock);
+    sqlite3_stmt *stmt=NULL;int count=-1;
+    if(db && sqlite3_prepare_v2(db,
+        "SELECT COUNT(DISTINCT COALESCE(NULLIF(cover_id,''),album_id)) FROM REMOTE_STAGE "
+        "WHERE source=? AND COALESCE(NULLIF(cover_id,''),album_id)<>''",-1,&stmt,NULL)==SQLITE_OK) {
+        sqlite3_bind_text(stmt,1,source,-1,SQLITE_TRANSIENT);
+        if(sqlite3_step(stmt)==SQLITE_ROW)count=sqlite3_column_int(stmt,0);
+    }
+    sqlite3_finalize(stmt);pthread_mutex_unlock(&db_lock);return count;
 }
 
 int library_remote_covers(const char *source, int offset, char ids[][128], int capacity) {

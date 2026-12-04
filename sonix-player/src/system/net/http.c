@@ -8,6 +8,7 @@
 #include <stdarg.h>
 
 #include <errno.h>
+#include <limits.h>
 #include <netdb.h>
 #include <pthread.h>
 #include <resolv.h>
@@ -938,9 +939,11 @@ static bool stream_open_once(http_stream_t *st, const char *url, int timeout_sec
 	// does not end), a downloaded file does: this is what turns an endless
 	// spinner into a progress bar.
 	char length_text[32];
-	st->content_length = header_value(headers, "Content-Length", length_text, sizeof(length_text))
-							 ? strtol(length_text, NULL, 10)
-							 : 0;
+    errno=0;
+    st->content_length64 = header_value(headers,"Content-Length",length_text,sizeof(length_text))
+        ? strtoll(length_text,NULL,10) : 0;
+    if(errno==ERANGE)st->content_length64=-1;
+    st->content_length=st->content_length64>LONG_MAX?LONG_MAX:(long)st->content_length64;
 
 	header_value(headers, "icy-name", st->icy_name, sizeof(st->icy_name));
 	header_value(headers, "icy-genre", st->icy_genre, sizeof(st->icy_genre));
