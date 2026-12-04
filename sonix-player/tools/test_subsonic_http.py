@@ -82,8 +82,13 @@ class Handler(BaseHTTPRequestHandler):
                 if song_id == "slow":
                     time.sleep(1)
                     return
-                self.wfile.write(payload)
-                download_count += 1
+                try:
+                    self.wfile.write(payload)
+                except (BrokenPipeError, ConnectionResetError):
+                    if song_id != "pipeline":
+                        raise
+                if song_id != "pipeline":
+                    download_count += 1
                 return
             response = {"status": "ok", "version": "1.16.1"}
             if form["t"] != [token]:
@@ -115,7 +120,7 @@ with tempfile.TemporaryDirectory(prefix="sonix-http-test-") as directory:
         "src/system/streaming/subsoniccache.c",
         "src/system/core/json.c", "src/system/core/md5.c",
         "src/system/net/http.c", "src/system/net/tls.c",
-        "-pthread", "-ldl", "-Wl,--wrap=opendir", "-Wl,--wrap=statvfs", "-Wl,--wrap=http_stream_read", "-o", executable,
+        "-pthread", "-ldl", "-Wl,--wrap=opendir", "-Wl,--wrap=statvfs", "-Wl,--wrap=http_stream_read", "-Wl,--wrap=fwrite", "-o", executable,
     ], cwd=root, check=True)
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     worker = threading.Thread(target=server.serve_forever, daemon=True)
@@ -124,12 +129,15 @@ with tempfile.TemporaryDirectory(prefix="sonix-http-test-") as directory:
         subprocess.run([executable, f"http://127.0.0.1:{server.server_port}/navidrome", directory],
                        check=True, timeout=30)
         assert not errors, errors
-        assert len(seen_salts) == 13
+        assert len(seen_salts) == 16
         assert download_count == 7
         cached = list(Path(directory).glob(".local/subsonic-cache/*.wav"))
         assert len(cached) == 3
         assert all(path.read_bytes() == audio_bytes for path in cached)
         assert not list(Path(directory).glob(".local/subsonic-cache/*.part"))
+        assert (Path(directory) / "pipeline-0.wav").read_bytes() == audio_bytes
+        assert not (Path(directory) / "pipeline-1.wav").exists()
+        assert not (Path(directory) / "pipeline-2.wav").exists()
     finally:
         server.shutdown()
         server.server_close()

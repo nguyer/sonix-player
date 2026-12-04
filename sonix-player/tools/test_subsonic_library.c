@@ -226,6 +226,19 @@ static void test_playlists(subsonic_client_t *client,const char *root,const char
 	assert(subsonic_playlist_put(client,NULL,"API large",(const char (*)[128])large,500,large_id));free(large);
 	assert(subsonic_playlist_get(client,large_id,&remote));assert(remote.count==500);subsonic_playlist_free(&remote);
 	assert(subsonic_playlist_delete(client,large_id));
+	// Large imports preserve duplicates/order and roll back an unresolved ID.
+	library_playlist_link_t bulk={0};strcpy(bulk.source,source);
+	strcpy(bulk.id,"bulk-test");strcpy(bulk.local_name,"Bulk import");
+	char (*bulk_ids)[128]=calloc(10000,128);assert(bulk_ids);
+	for(int i=0;i<10000;++i)snprintf(bulk_ids[i],128,"catalog-%d",i%2);
+	assert(library_playlist_remote_replace(&bulk,NULL,(const char (*)[128])bulk_ids,10000,library_revision(LIBRARY_LIST_PLAYLIST)));
+	char (*read_ids)[128]=NULL;int read_count=0;unsigned bulk_revision=0;
+	assert(library_playlist_remote_ids(source,bulk.local_name,&read_ids,&read_count,&bulk_revision));
+	assert(read_count==10000 && !memcmp(read_ids,bulk_ids,10000*128));free(read_ids);
+	strcpy(bulk_ids[9999],"missing-track");
+	assert(!library_playlist_remote_replace(&bulk,bulk.local_name,(const char (*)[128])bulk_ids,10000,bulk_revision));
+	assert(library_playlist_count(bulk.local_name)==10000);
+	assert(library_playlist_link_drop(&bulk,true,bulk_revision));free(bulk_ids);
 	atomic_store(&cancel,true);assert(subsonicplaylists_sync(client,&cancel)==-1);
 }
 

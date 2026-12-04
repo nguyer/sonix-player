@@ -112,7 +112,11 @@ bool library_playlist_link(const char *name, library_playlist_link_t *out) {
 }
 bool library_playlist_link_record(const library_playlist_link_t *r,unsigned revision) {
 	pthread_mutex_lock(&db_lock);
-	bool ok=db && !scan_running && generation[GEN_PLAYLISTS]==revision && playlist_link_write(r);
+	// Commit mapping and dirty-marker writes together.
+	bool transaction=db && !scan_running && generation[GEN_PLAYLISTS]==revision && exec("BEGIN");
+	bool ok=transaction && playlist_link_write(r);
+	if(ok)ok=exec("COMMIT");
+	if(!ok && transaction)exec("ROLLBACK");
 	pthread_mutex_unlock(&db_lock);return ok;
 }
 bool library_playlist_remote_ids(const char *source,const char *name,char (**ids)[128],int *count,unsigned *revision) {
@@ -152,22 +156,26 @@ bool library_playlist_remote_replace(const library_playlist_link_t *link,const c
 	}
 	if(ok) ok=playlist_create_locked(table);
 	if(ok){snprintf(sql,sizeof(sql),"DELETE FROM %s",table);ok=exec(sql);}
-	sqlite3_stmt *s=NULL;
+	// Reuse the INSERT rather than reparsing it and its triggers per track.
+	sqlite3_stmt *s=NULL,*insert=NULL;
 	if(ok) ok=sqlite3_prepare_v2(db,"SELECT path,title,artist,duration FROM REMOTE_MEDIA WHERE source=? AND remote_id=? LIMIT 1",-1,&s,NULL)==SQLITE_OK;
+	if(ok) {
+		snprintf(sql,sizeof(sql),"INSERT INTO %s(path,title,artist,seconds,present) VALUES(?,?,?,?,1)",table);
+		ok=sqlite3_prepare_v2(db,sql,-1,&insert,NULL)==SQLITE_OK;
+	}
 	for(int i=0;ok && i<count;++i) {
 		sqlite3_bind_text(s,1,link->source,-1,SQLITE_TRANSIENT);sqlite3_bind_text(s,2,ids[i],-1,SQLITE_TRANSIENT);
 		ok=sqlite3_step(s)==SQLITE_ROW;
 		if(ok) {
-			library_playlist_row_t row={0};
-			snprintf(row.path,sizeof(row.path),"%s",sqlite3_column_text(s,0));
-			snprintf(row.title,sizeof(row.title),"%s",sqlite3_column_text(s,1));
-			snprintf(row.artist,sizeof(row.artist),"%s",sqlite3_column_text(s,2));
-			row.seconds=sqlite3_column_int(s,3);row.present=true;
-			ok=playlist_append_locked(table,&row);
+			for(int column=0;column<3;++column)
+				sqlite3_bind_text(insert,column+1,(const char *)sqlite3_column_text(s,column),-1,SQLITE_TRANSIENT);
+			sqlite3_bind_int64(insert,4,sqlite3_column_int64(s,3));
+			ok=sqlite3_step(insert)==SQLITE_DONE;
+			sqlite3_reset(insert);
 		}
 		sqlite3_reset(s);
 	}
-	sqlite3_finalize(s);
+	sqlite3_finalize(s);sqlite3_finalize(insert);
 	if(ok) ok=playlist_link_write(link);
 	if(ok) ok=exec("COMMIT");
 	if(!ok && transaction) exec("ROLLBACK");

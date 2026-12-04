@@ -67,6 +67,7 @@ static const char *const SCHEMA[] = {
 	"remote_id TEXT,album_id TEXT,title TEXT,artist TEXT,album TEXT,cover_id TEXT,duration INT,track INT,suffix TEXT,"
 	"sortkey TEXT,character TEXT,album_key TEXT,album_artist TEXT,genre TEXT,year INT,disc INT)",
 	"CREATE INDEX IF NOT EXISTS remote_media_source ON REMOTE_MEDIA(source)",
+	"CREATE INDEX IF NOT EXISTS remote_media_identity ON REMOTE_MEDIA(source,remote_id)",
 	"CREATE TABLE IF NOT EXISTS REMOTE_STAGE(path TEXT PRIMARY KEY,source TEXT,server TEXT,username TEXT,"
 	"remote_id TEXT,album_id TEXT,title TEXT,artist TEXT,album TEXT,cover_id TEXT,duration INT,track INT,suffix TEXT,"
 	"sortkey TEXT,character TEXT,album_key TEXT,album_artist TEXT,genre TEXT,year INT,disc INT)",

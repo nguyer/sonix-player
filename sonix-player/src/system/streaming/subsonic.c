@@ -59,6 +59,9 @@ bool subsonic_server_available(const char *server,const char *username){
  pthread_mutex_unlock(&availability_lock);return available;
 }
 
+typedef struct download_writer download_writer_t;
+static void download_writer_abort(download_writer_t *writer);
+static download_writer_t *active_writer;
 static pthread_mutex_t transfer_lock = PTHREAD_MUTEX_INITIALIZER;
 static http_stream_t *active_stream;
 static bool transfer_busy, transfer_cancelled;
@@ -73,6 +76,7 @@ bool subsonic_download_busy(void) {
 void subsonic_download_cancel(void) {
 	pthread_mutex_lock(&transfer_lock);
 	if (transfer_busy) transfer_cancelled = true;
+    if(active_writer)download_writer_abort(active_writer);
 	if (active_stream) http_stream_wake(active_stream);
 	pthread_mutex_unlock(&transfer_lock);
 }
@@ -274,9 +278,133 @@ bool subsonic_download(subsonic_client_t *c,const char *id,const char *path) {
  return subsonic_download_limited(c,id,path,512LL*1024*1024,0,NULL);
 }
 
+static long long download_nanos(clockid_t clock) {
+    struct timespec t;
+    if(clock_gettime(clock,&t)!=0)return -1;
+    return (long long)t.tv_sec*1000000000+t.tv_nsec;
+}
 static long long download_millis(void) {
     struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);
     return (long long)t.tv_sec*1000+t.tv_nsec/1000000;
+}
+// Four fixed blocks let receive calls overlap SD writes without unbounded
+// allocation or concurrent downloads. A slot stays occupied until its write
+// finishes, so the producer can never overwrite data still being consumed.
+#define DOWNLOAD_BLOCK (64*1024)
+#define DOWNLOAD_BLOCKS 4
+struct download_writer {
+    pthread_mutex_t lock;
+    pthread_cond_t ready,room;
+    pthread_t thread;
+    FILE *file;
+    http_stream_t *stream;
+    unsigned head,tail,count;
+    size_t lengths[DOWNLOAD_BLOCKS];
+    unsigned char blocks[DOWNLOAD_BLOCKS][DOWNLOAD_BLOCK];
+    long long queued_bytes,write_ns,cpu_ns,wait_ns;
+    bool finished,aborted,failed;
+};
+static void download_writer_abort(download_writer_t *w) {
+    pthread_mutex_lock(&w->lock);
+    w->aborted=true;
+    pthread_cond_broadcast(&w->ready);pthread_cond_broadcast(&w->room);
+    pthread_mutex_unlock(&w->lock);
+}
+static bool download_writer_failed(download_writer_t *w) {
+    pthread_mutex_lock(&w->lock);bool failed=w->failed;
+    pthread_mutex_unlock(&w->lock);return failed;
+}
+static long long download_writer_pending(download_writer_t *w) {
+    pthread_mutex_lock(&w->lock);long long bytes=w->queued_bytes;
+    pthread_mutex_unlock(&w->lock);return bytes;
+}
+static void *download_writer_worker(void *arg) {
+    download_writer_t *w=arg;
+    long long began=download_nanos(CLOCK_THREAD_CPUTIME_ID);
+    for(;;) {
+        pthread_mutex_lock(&w->lock);
+        while(!w->count && !w->finished && !w->aborted)
+            pthread_cond_wait(&w->ready,&w->lock);
+        if(w->aborted || (!w->count && w->finished)) {
+            pthread_mutex_unlock(&w->lock);break;
+        }
+        unsigned index=w->head;size_t length=w->lengths[index];
+        pthread_mutex_unlock(&w->lock);
+        long long phase=download_nanos(CLOCK_MONOTONIC);
+        bool ok=fwrite(w->blocks[index],1,length,w->file)==length;
+        w->write_ns+=download_nanos(CLOCK_MONOTONIC)-phase;
+        pthread_mutex_lock(&w->lock);
+        w->queued_bytes-=(long long)length;
+        w->head=(w->head+1)%DOWNLOAD_BLOCKS;--w->count;
+        if(!ok){w->failed=true;w->aborted=true;}
+        pthread_cond_broadcast(&w->room);
+        pthread_mutex_unlock(&w->lock);
+        if(!ok){http_stream_wake(w->stream);break;}
+    }
+    long long phase=download_nanos(CLOCK_MONOTONIC);
+    bool closed=fclose(w->file)==0;
+    w->write_ns+=download_nanos(CLOCK_MONOTONIC)-phase;
+    pthread_mutex_lock(&w->lock);
+    if(!closed)w->failed=true;
+    pthread_mutex_unlock(&w->lock);
+    long long ended=download_nanos(CLOCK_THREAD_CPUTIME_ID);
+    w->cpu_ns=began>=0 && ended>=0?ended-began:-1;
+    return NULL;
+}
+static download_writer_t *download_writer_start(FILE *file,http_stream_t *stream) {
+    download_writer_t *w=calloc(1,sizeof(*w));if(!w)return NULL;
+    if(pthread_mutex_init(&w->lock,NULL)){free(w);return NULL;}
+    if(pthread_cond_init(&w->ready,NULL)){
+        pthread_mutex_destroy(&w->lock);free(w);return NULL;
+    }
+    if(pthread_cond_init(&w->room,NULL)){
+        pthread_cond_destroy(&w->ready);pthread_mutex_destroy(&w->lock);free(w);return NULL;
+    }
+    w->file=file;w->stream=stream;
+    if(pthread_create(&w->thread,NULL,download_writer_worker,w)){
+        pthread_cond_destroy(&w->room);pthread_cond_destroy(&w->ready);
+        pthread_mutex_destroy(&w->lock);free(w);return NULL;
+    }
+    pthread_mutex_lock(&transfer_lock);
+    active_writer=w;
+    if(transfer_cancelled)download_writer_abort(w);
+    pthread_mutex_unlock(&transfer_lock);
+    return w;
+}
+static unsigned char *download_writer_buffer(download_writer_t *w) {
+    long long began=download_nanos(CLOCK_MONOTONIC);
+    pthread_mutex_lock(&w->lock);
+    while(w->count==DOWNLOAD_BLOCKS && !w->aborted)
+        pthread_cond_wait(&w->room,&w->lock);
+    unsigned char *buffer=w->aborted?NULL:w->blocks[w->tail];
+    pthread_mutex_unlock(&w->lock);
+    w->wait_ns+=download_nanos(CLOCK_MONOTONIC)-began;
+    return buffer;
+}
+static bool download_writer_commit(download_writer_t *w,size_t length) {
+    pthread_mutex_lock(&w->lock);
+    bool ok=!w->aborted;
+    if(ok) {
+        w->lengths[w->tail]=length;w->tail=(w->tail+1)%DOWNLOAD_BLOCKS;
+        ++w->count;w->queued_bytes+=(long long)length;
+        pthread_cond_signal(&w->ready);
+    }
+    pthread_mutex_unlock(&w->lock);return ok;
+}
+static bool download_writer_finish(download_writer_t *w,bool keep,
+    long long *write_ns,long long *cpu_ns,long long *wait_ns) {
+    // Detach before joining/freeing: cancellation holds transfer_lock before
+    // touching the writer, and must never see a pointer after it is freed.
+    pthread_mutex_lock(&transfer_lock);active_writer=NULL;pthread_mutex_unlock(&transfer_lock);
+    pthread_mutex_lock(&w->lock);
+    w->finished=true;if(!keep)w->aborted=true;
+    pthread_cond_broadcast(&w->ready);pthread_cond_broadcast(&w->room);
+    pthread_mutex_unlock(&w->lock);
+    pthread_join(w->thread,NULL);
+    bool ok=!w->failed;
+    *write_ns=w->write_ns;*cpu_ns=w->cpu_ns;*wait_ns=w->wait_ns;
+    pthread_cond_destroy(&w->room);pthread_cond_destroy(&w->ready);
+    pthread_mutex_destroy(&w->lock);free(w);return ok;
 }
 bool subsonic_download_limited(subsonic_client_t *c,const char *id,const char *path,
  long long allowance,long long reserve,const atomic_bool *cancel) {
@@ -297,6 +425,10 @@ bool subsonic_download_limited(subsonic_client_t *c,const char *id,const char *p
 	pthread_mutex_unlock(&transfer_lock);
     wifi_bulk_transfer_begin();
     long long began=download_millis();
+    long long cpu_began=download_nanos(CLOCK_THREAD_CPUTIME_ID);
+    long long process_began=download_nanos(CLOCK_PROCESS_CPUTIME_ID);
+    long long receive_ns=0,write_ns=0,space_ns=0,writer_cpu_ns=0,queue_wait_ns=0;
+    unsigned reads=0;
 	http_stream_t stream;
 	if (!http_stream_post_open(&stream, url, form, 15)) {
 		note_server(c,false);
@@ -319,7 +451,9 @@ bool subsonic_download_limited(subsonic_client_t *c,const char *id,const char *p
  char *slash=strrchr(parent,'/');if(slash)*slash=0;else strcpy(parent,".");
  struct statvfs space;
  if(reserve>0){
-  if(statvfs(parent,&space)!=0){transfer_end(&stream);return fail(c,tr("navidrome_cannot_check_free_storage"));}
+  long long phase=download_nanos(CLOCK_MONOTONIC);
+  int checked=statvfs(parent,&space);space_ns+=download_nanos(CLOCK_MONOTONIC)-phase;
+  if(checked!=0){transfer_end(&stream);return fail(c,tr("navidrome_cannot_check_free_storage"));}
   long long available=(long long)space.f_bavail*(long long)space.f_frsize-reserve;
   if(available<budget)budget=available;
  }
@@ -333,41 +467,73 @@ bool subsonic_download_limited(subsonic_client_t *c,const char *id,const char *p
 	if (fd < 0) { transfer_end(&stream); return fail(c, tr("navidrome_cannot_create_the_song_cache_file")); }
 	FILE *file = fdopen(fd, "wb");
 	if (!file) { close(fd); unlink(path); transfer_end(&stream); return fail(c, tr("navidrome_cannot_open_the_song_cache_file")); }
-    // Coalesce small socket/TLS reads into larger SD writes.
-    char buffer[64*1024];
-    setvbuf(file,NULL,_IOFBF,sizeof(buffer));
+    setvbuf(file,NULL,_IOFBF,DOWNLOAD_BLOCK);
+    download_writer_t *writer=download_writer_start(file,&stream);
+    if(!writer) {
+        fclose(file);unlink(path);transfer_end(&stream);
+        return fail(c,tr("navidrome_not_enough_memory_for_the_request"));
+    }
+    unsigned char *buffer=NULL;
+    size_t filled=0;
     long long next_space_check=1024*1024;
-	long long total = 0;
-	bool ok = true;
-	for (;;) {
-		if (stream.content_length64 && total == stream.content_length64) break;
-		pthread_mutex_lock(&transfer_lock);
-		cancelled = transfer_cancelled;
-		pthread_mutex_unlock(&transfer_lock);
-  if(cancel && atomic_load(cancel))cancelled=true;
-  if (cancelled) { ok = false; break; }
-  if(reserve>0 && total>=next_space_check){
-   if(statvfs(parent,&space)!=0 || (long long)space.f_bavail*(long long)space.f_frsize<reserve+(long long)sizeof(buffer)){ok=false;break;}
-   next_space_check=total>LLONG_MAX-1024*1024?LLONG_MAX:total+1024*1024;
-  }
-		int n = http_stream_read(&stream, buffer, sizeof(buffer));
-		if (n == 0) { if(stream.content_length64 && total!=stream.content_length64)note_server(c,false); break; }
-		if (n < 0) { if(!cancelled && !(cancel && atomic_load(cancel)))note_server(c,false); ok=false;break; }
-        if (total > max_bytes - n) { ok = false; break; }
-		if (stream.content_length64 && n > stream.content_length64 - total) { ok = false; break; }
-		if (fwrite(buffer, 1, (size_t)n, file) != (size_t)n) { ok = false; break; }
-		total += n;
-	}
-	if (!total || (stream.content_length64 && total != stream.content_length64)) ok = false;
-	if (fclose(file) != 0) ok = false;
+    long long total=0;
+    bool ok=true;
+    for(;;) {
+        if(stream.content_length64 && total==stream.content_length64)break;
+        pthread_mutex_lock(&transfer_lock);cancelled=transfer_cancelled;pthread_mutex_unlock(&transfer_lock);
+        if(cancel && atomic_load(cancel))cancelled=true;
+        if(cancelled){ok=false;break;}
+        if(reserve>0 && total>=next_space_check) {
+            long long pending=download_writer_pending(writer);
+            long long phase=download_nanos(CLOCK_MONOTONIC);
+            int checked=statvfs(parent,&space);space_ns+=download_nanos(CLOCK_MONOTONIC)-phase;
+            if(checked!=0 || (long long)space.f_bavail*(long long)space.f_frsize<
+                reserve+pending+DOWNLOAD_BLOCK){ok=false;break;}
+            next_space_check=total>LLONG_MAX-1024*1024?LLONG_MAX:total+1024*1024;
+        }
+        if(!buffer) {
+            buffer=download_writer_buffer(writer);
+            if(!buffer){ok=false;break;}
+        }
+        long long phase=download_nanos(CLOCK_MONOTONIC);
+        int n=http_stream_read(&stream,buffer+filled,DOWNLOAD_BLOCK-(int)filled);
+        receive_ns+=download_nanos(CLOCK_MONOTONIC)-phase;++reads;
+        if(n<=0) {
+            pthread_mutex_lock(&transfer_lock);cancelled=transfer_cancelled;pthread_mutex_unlock(&transfer_lock);
+            if(cancel && atomic_load(cancel))cancelled=true;
+            if(!cancelled && !download_writer_failed(writer) &&
+                (n<0 || (stream.content_length64 && total!=stream.content_length64)))note_server(c,false);
+            if(n<0)ok=false;
+            break;
+        }
+        if(total>max_bytes-n || (stream.content_length64 && n>stream.content_length64-total)){
+            ok=false;break;
+        }
+        total+=n;filled+=(size_t)n;
+        if(filled==DOWNLOAD_BLOCK || (stream.content_length64 && total==stream.content_length64)) {
+            if(!download_writer_commit(writer,filled)){ok=false;break;}
+            buffer=NULL;filled=0;
+        }
+    }
+    if(!total || (stream.content_length64 && total!=stream.content_length64))ok=false;
+    if(ok && filled && !download_writer_commit(writer,filled))ok=false;
+    if(!download_writer_finish(writer,ok,&write_ns,&writer_cpu_ns,&queue_wait_ns))ok=false;
 	pthread_mutex_lock(&transfer_lock);
-	if (transfer_cancelled) ok = false;
+	if (transfer_cancelled || (cancel && atomic_load(cancel))) ok = false;
 	pthread_mutex_unlock(&transfer_lock);
 	transfer_end(&stream);
 	if (!ok) { unlink(path); return fail(c, tr("navidrome_song_download_was_interrupted_or_storage_is_full_try_again")); }
     long long elapsed=download_millis()-began;
     fprintf(stderr,"Navidrome download: %lld bytes, %lld ms (%lld KiB/s), connection %lld ms\n",
         total,elapsed,(long long)total*1000/(elapsed>0?elapsed:1)/1024,connected_at-began);
+    long long cpu_end=download_nanos(CLOCK_THREAD_CPUTIME_ID);
+    long long process_end=download_nanos(CLOCK_PROCESS_CPUTIME_ID);
+    fprintf(stderr,"Navidrome transfer timing: receive %lld ms, write %lld ms, space checks %lld ms, "
+        "queue wait %lld ms, download CPU %lld ms, player CPU %lld ms, %u reads (average %lld bytes)\n",
+        receive_ns/1000000,write_ns/1000000,space_ns/1000000,queue_wait_ns/1000000,
+        cpu_began>=0 && cpu_end>=0 && writer_cpu_ns>=0?(cpu_end-cpu_began+writer_cpu_ns)/1000000:-1,
+        process_began>=0 && process_end>=0?(process_end-process_began)/1000000:-1,
+        reads,reads?total/reads:0);
 	return true;
 }
 
