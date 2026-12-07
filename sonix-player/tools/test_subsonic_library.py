@@ -27,6 +27,9 @@ playlist_failure = None
 def png_chunk(kind, data):
     return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
 
+fixture_flac = (bytes.fromhex("664c61430000002200c000c00000000000000ac440f000000180000000000000000000000000000000008100027c") + bytes(636)
+                + bytes.fromhex("fff8190800ba00000030b2fff8190801bd0000005cca"))
+
 
 cover_png = (b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 2, 0, 0, 0))
              + png_chunk(b"IDAT", zlib.compress((b"\x00" + b"\x20\x80\xe0" * 2) * 2)) + png_chunk(b"IEND", b""))
@@ -150,7 +153,7 @@ class CatalogServer(BaseHTTPRequestHandler):
                 if "download" in self.path and slow_download:
                     slow_download = False
                     time.sleep(0.5)
-                payload = b'{"subsonic-response":{"status":"ok"}}' if "ping" in self.path else b"fLaC" + b"fixture" * 100
+                payload = b'{"subsonic-response":{"status":"ok"}}' if "ping" in self.path else fixture_flac
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json" if "ping" in self.path else "audio/flac")
                 self.send_header("Content-Length", str(len(payload)))

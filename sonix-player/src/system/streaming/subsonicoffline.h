@@ -3,6 +3,7 @@
 #include "subsonic.h"
 typedef enum { SUBSONIC_OFFLINE_PENDING, SUBSONIC_OFFLINE_COMPLETE,
  SUBSONIC_OFFLINE_STOPPED, SUBSONIC_OFFLINE_FAILED } subsonic_offline_result_t;
+// done and total count network downloads in the current sync.
 typedef struct { bool running,removing; subsonic_offline_result_t result; int done,total; long long bytes; char message[256],source[33],path[512]; } subsonic_offline_status_t;
 void subsonicoffline_set_notify(void (*notify)(void));
 bool subsonicoffline_start(const subsonic_client_t *client,const char *root,bool refresh);

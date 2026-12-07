@@ -166,7 +166,7 @@ static bool fetch_playback(request_t *r){
  if(!r->temporary)return subsoniccache_fetch(&r->client,&r->song,r->root,r->path,sizeof(r->path));
  char source[33];offline_options_t options;subsoniccache_source(&r->client,source);
  if(!library_offline_options(source,&options))return false;
- return subsoniccache_fetch_offline(&r->client,&r->song,r->root,r->path,sizeof(r->path),512LL*1024*1024,options.reserve_bytes,false,&play_cancelled);
+ return subsoniccache_fetch_offline(&r->client,&r->song,r->root,r->path,sizeof(r->path),512LL*1024*1024,options.reserve_bytes,false,&play_cancelled,NULL);
 }
 static void *request_worker(void *arg) {
 	request_t *r = arg;

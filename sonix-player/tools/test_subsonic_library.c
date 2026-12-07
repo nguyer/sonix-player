@@ -21,18 +21,28 @@
 #include "src/system/db/sqlite3.h"
 #include "src/gui/streaming/subsonicpage.c"
 
-static atomic_bool measure_unchanged,simulate_large_track_failure;
+static atomic_bool measure_unchanged,measure_download_progress,simulate_large_track_failure,simulate_corrupt_flac;
 static atomic_llong large_track_allowance;
 static atomic_uint measured_fetches,measured_notes,measured_sums;
-bool __real_subsoniccache_fetch_offline(subsonic_client_t *,const subsonic_song_t *,const char *,char *,size_t,int64_t,int64_t,bool,const atomic_bool *);
-bool __wrap_subsoniccache_fetch_offline(subsonic_client_t *c,const subsonic_song_t *song,const char *root,char *path,size_t size,int64_t allowance,int64_t reserve,bool force,const atomic_bool *cancel){
+bool __real_subsoniccache_fetch_offline(subsonic_client_t *,const subsonic_song_t *,const char *,char *,size_t,int64_t,int64_t,bool,const atomic_bool *,bool *);
+bool __wrap_subsoniccache_fetch_offline(subsonic_client_t *c,const subsonic_song_t *song,const char *root,char *path,size_t size,int64_t allowance,int64_t reserve,bool force,const atomic_bool *cancel,bool *downloaded){
  if(atomic_load(&measure_unchanged))atomic_fetch_add(&measured_fetches,1);
+ if(atomic_load(&measure_download_progress) &&
+    (!strcmp(song->id,"catalog-1") || !strcmp(song->id,"catalog-2"))){
+  subsonic_offline_status_t progress;subsonicoffline_status(&progress);
+  assert(progress.running && progress.total==2 && progress.done==(!strcmp(song->id,"catalog-2") ? 1 : 0));
+ }
+ if(atomic_load(&simulate_corrupt_flac) && !strcmp(song->id,"catalog-1")){
+  c->download_failed_integrity=true;
+  snprintf(c->error,sizeof(c->error),"%s",tr("navidrome_download_failed_flac_integrity_check"));
+  return false;
+ }
  if(atomic_load(&simulate_large_track_failure) && !strcmp(song->id,"catalog-8")) {
   atomic_store(&large_track_allowance,allowance);
   snprintf(c->error,sizeof(c->error),"%s",tr("navidrome_cannot_download_the_song_check_access_and_use_the_final_server_url"));
   return false;
  }
- return __real_subsoniccache_fetch_offline(c,song,root,path,size,allowance,reserve,force,cancel);
+ return __real_subsoniccache_fetch_offline(c,song,root,path,size,allowance,reserve,force,cancel,downloaded);
 }
 bool __real_library_offline_note(const char *,const char *,int64_t,int64_t,int);
 bool __wrap_library_offline_note(const char *source,const char *id,int64_t bytes,int64_t stamp,int status){
@@ -338,6 +348,7 @@ static void test_offline(subsonic_client_t *client,const char *root,const char *
  assert(!subsonicoffline_busy());
  subsonic_offline_status_t state;subsonicoffline_status(&state);
  fprintf(stderr,"offline test: %s\n",state.message);
+ assert(state.done==1 && state.total==1);
  assert(library_offline_files(source,0,files,10)==1);
  assert(files[0].bytes>0 && files[0].status==2);
  char marker[560];snprintf(marker,sizeof(marker),"%s.offline",files[0].path);
@@ -389,11 +400,11 @@ static void test_offline(subsonic_client_t *client,const char *root,const char *
  atomic_store(&simulate_large_track_failure,false);
  assert(!subsonicoffline_busy() && atomic_load(&large_track_allowance)>3LL*1024*1024*1024);
  subsonicoffline_status(&state);
- assert(state.result==SUBSONIC_OFFLINE_FAILED && state.done==1 && state.total==2);
+ assert(state.result==SUBSONIC_OFFLINE_FAILED && state.done==0 && state.total==1);
  gui_post_drain();rebuild_home();
  assert(!lv_obj_is_hidden(sync_progress_label));
  assert(strstr(lv_label_get_text(sync_progress_label),state.message));
- assert(strstr(lv_label_get_text(sync_progress_label),"1 / 2 - 50%"));
+ assert(strstr(lv_label_get_text(sync_progress_label),"0 / 1 - 0%"));
  assert(sqlite3_open(db_path,&fixture)==SQLITE_OK);
  sql=sqlite3_mprintf("UPDATE REMOTE_MEDIA SET file_size=0 WHERE source=%Q AND remote_id='catalog-8'",source);
  assert(sql && sqlite3_exec(fixture,sql,NULL,NULL,NULL)==SQLITE_OK);sqlite3_free(sql);sqlite3_close(fixture);
@@ -763,7 +774,8 @@ static void test_unchanged_offline_sync(subsonic_client_t *client,const char *ro
  assert(library_offline_options(source,&options));options.mode=OFFLINE_MIRROR;options.automatic=0;options.charging_only=0;options.max_bytes=131072;options.reserve_bytes=0;
  assert(library_offline_save_options(source,&options));
  assert(subsonicoffline_start(client,root,false));wait_offline();
- subsonic_offline_status_t status;subsonicoffline_status(&status);assert(status.done==51 && status.total==51);
+ subsonic_offline_status_t status;subsonicoffline_status(&status);
+ assert(status.result==SUBSONIC_OFFLINE_COMPLETE && status.done==status.total && status.total<=51);
  subsonic_song_t song={0};strcpy(song.id,"catalog-0");strcpy(song.suffix,"flac");
  char path[512],marker[560];assert(subsoniccache_path(client,&song,root,path,sizeof(path)));snprintf(marker,sizeof(marker),"%s.offline",path);
  struct stat before,after;assert(stat(marker,&before)==0);
@@ -774,9 +786,39 @@ static void test_unchanged_offline_sync(subsonic_client_t *client,const char *ro
  long long elapsed=(long long)(ended.tv_sec-began.tv_sec)*1000+(ended.tv_nsec-began.tv_nsec)/1000000;
  assert(atomic_load(&measured_fetches)==0 && atomic_load(&measured_notes)==0 && atomic_load(&measured_sums)==1);
  assert(stat(marker,&after)==0 && before.st_mtim.tv_sec==after.st_mtim.tv_sec && before.st_mtim.tv_nsec==after.st_mtim.tv_nsec);
- subsonicoffline_status(&status);assert(status.done==51 && status.total==51);
+ subsonicoffline_status(&status);assert(status.done==0 && status.total==0);
  fprintf(stderr,"Unchanged offline sync: 51 cached tracks, %lld ms, zero fetches or per-track DB writes.\n",elapsed);
  assert(elapsed<2000); // the old unconditional delay alone took 5100 ms
+
+ // An existing cache file without a pin can be promoted locally. Two missing
+ // downloads among the other cached tracks should give a total of two.
+ assert(unlink(marker)==0);
+ for(int i=1;i<=2;++i){
+  snprintf(song.id,sizeof(song.id),"catalog-%d",i);
+  assert(subsoniccache_path(client,&song,root,path,sizeof(path)));
+  assert(unlink(path)==0);
+ }
+ atomic_store(&measure_download_progress,true);
+ assert(subsonicoffline_start(client,root,false));wait_offline();
+ atomic_store(&measure_download_progress,false);
+ subsonicoffline_status(&status);
+ assert(status.result==SUBSONIC_OFFLINE_COMPLETE && status.done==2 && status.total==2);
+ assert(access(marker,F_OK)==0);
+
+ char rejected[512];
+ strcpy(song.id,"catalog-1");
+ assert(subsoniccache_path(client,&song,root,rejected,sizeof(rejected)));
+ assert(unlink(rejected)==0 && unlink(path)==0); // catalog-1 and catalog-2
+ atomic_store(&simulate_corrupt_flac,true);
+ assert(subsonicoffline_start(client,root,false));wait_offline();
+ atomic_store(&simulate_corrupt_flac,false);
+ subsonicoffline_status(&status);
+ assert(status.result==SUBSONIC_OFFLINE_FAILED && status.done==1 && status.total==2);
+ assert(access(rejected,F_OK)!=0 && access(path,F_OK)==0);
+ assert(subsonicoffline_start(client,root,false));wait_offline();
+ subsonicoffline_status(&status);
+ assert(status.result==SUBSONIC_OFFLINE_COMPLETE && status.done==1 && status.total==1);
+ assert(access(rejected,F_OK)==0);
  options.mode=OFFLINE_SELECTIVE;assert(library_offline_save_options(source,&options));
 }
 static int ordinary_events,coalesced_events;

@@ -13,6 +13,7 @@ typedef struct {
 	char username[128];
 	char password[256];
 	char error[256];
+	bool download_failed_integrity; // last file was rejected after retries
 } subsonic_client_t;
 
 typedef struct {

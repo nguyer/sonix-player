@@ -114,7 +114,7 @@ int main(int argc, char **argv) {
     assert(atomic_load(&bulk_holds)==0);
     subsonic_song_t offline=songs[0];strcpy(offline.id,"offline-fast-path");
     measure_offline=true;
-    assert(subsoniccache_fetch_offline(&c,&offline,argv[2],again,sizeof(again),16*1024*1024,1,false,NULL));
+    assert(subsoniccache_fetch_offline(&c,&offline,argv[2],again,sizeof(again),16*1024*1024,1,false,NULL,NULL));
     measure_offline=false;
     assert(cache_directory_scans==0);
     assert(space_checks==2); // initial budget + 1 MiB checkpoint, despite 37-byte reads
@@ -149,6 +149,23 @@ int main(int argc, char **argv) {
         assert(!subsonic_download_busy() && atomic_load(&bulk_holds)==0);
         if(scenario==2)assert(subsonic_server_available(c.base_url,c.username));
     }
+    char flac_path[600];
+    snprintf(flac_path, sizeof(flac_path), "%s/after-interruption.flac", argv[2]);
+    assert(subsonic_download(&c, "flac-interrupted-once", flac_path));
+    snprintf(flac_path, sizeof(flac_path), "%s/incomplete.flac", argv[2]);
+    assert(!subsonic_download(&c, "flac-interrupted", flac_path));
+    assert(!c.download_failed_integrity);
+    assert(!strcmp(subsonic_last_error(&c), tr("navidrome_download_interrupted")));
+    assert(access(flac_path, F_OK) != 0 && !subsonic_download_busy() && atomic_load(&bulk_holds) == 0);
+    snprintf(flac_path, sizeof(flac_path), "%s/retried.flac", argv[2]);
+    assert(subsonic_download(&c, "flac-retry", flac_path));
+    snprintf(flac_path, sizeof(flac_path), "%s/rejected.flac", argv[2]);
+    assert(!subsonic_download(&c, "flac-reordered", flac_path));
+    assert(c.download_failed_integrity);
+    assert(!strcmp(subsonic_last_error(&c), "Downloaded FLAC was corrupted. Try again."));
+    assert(access(flac_path, F_OK) != 0 && !subsonic_download_busy() && atomic_load(&bulk_holds) == 0);
+    assert(subsonic_server_available(c.base_url, c.username));
+
 	char partial[600];
 	snprintf(partial, sizeof(partial), "%s/failure.wav", argv[2]);
 	const char *bad_ids[] = {"truncated", "api-error", "redirect", "oversized"};

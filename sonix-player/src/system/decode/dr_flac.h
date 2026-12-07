@@ -5143,7 +5143,7 @@ static drflac_bool32 drflac__decode_samples__lpc(drflac_bs* bs, drflac_uint32 bl
 }
 
 
-static drflac_bool32 drflac__read_next_flac_frame_header(drflac_bs* bs, drflac_uint8 streaminfoBitsPerSample, drflac_frame_header* header)
+static drflac_bool32 drflac__read_flac_frame_header(drflac_bs* bs, drflac_uint8 streaminfoBitsPerSample, drflac_frame_header* header, drflac_bool32* atEnd)
 {
     const drflac_uint32 sampleRateTable[12]  = {0, 88200, 176400, 192000, 8000, 16000, 22050, 24000, 32000, 44100, 48000, 96000};
     const drflac_uint8 bitsPerSampleTable[8] = {0, 8, 12, (drflac_uint8)-1, 16, 20, 24, 32};   /* -1 = reserved. 32 is RFC 9639's code 7. */
@@ -5162,7 +5162,20 @@ static drflac_bool32 drflac__read_next_flac_frame_header(drflac_bs* bs, drflac_u
         drflac_uint8 bitsPerSample = 0;
         drflac_bool32 isVariableBlockSize;
 
-        if (!drflac__find_and_seek_to_next_sync_code(bs)) {
+        if (atEnd != NULL) {
+            drflac_uint8 hi, lo;
+            *atEnd = DRFLAC_FALSE;
+#ifndef DR_FLAC_NO_CRC
+            drflac__reset_crc16(bs);
+#endif
+            if (!drflac__read_uint8(bs, 8, &hi)) {
+                *atEnd = DRFLAC_TRUE;
+                return DRFLAC_FALSE;
+            }
+            if (hi != 0xFF || !drflac__read_uint8(bs, 6, &lo) || lo != 0x3E) {
+                return DRFLAC_FALSE;
+            }
+        } else if (!drflac__find_and_seek_to_next_sync_code(bs)) {
             return DRFLAC_FALSE;
         }
 
@@ -5170,6 +5183,7 @@ static drflac_bool32 drflac__read_next_flac_frame_header(drflac_bs* bs, drflac_u
             return DRFLAC_FALSE;
         }
         if (reserved == 1) {
+            if (atEnd != NULL) return DRFLAC_FALSE;
             continue;
         }
         crc8 = drflac_crc8(crc8, reserved, 1);
@@ -5183,6 +5197,7 @@ static drflac_bool32 drflac__read_next_flac_frame_header(drflac_bs* bs, drflac_u
             return DRFLAC_FALSE;
         }
         if (blockSize == 0) {
+            if (atEnd != NULL) return DRFLAC_FALSE;
             continue;
         }
         crc8 = drflac_crc8(crc8, blockSize, 4);
@@ -5196,6 +5211,7 @@ static drflac_bool32 drflac__read_next_flac_frame_header(drflac_bs* bs, drflac_u
             return DRFLAC_FALSE;
         }
         if (channelAssignment > 10) {
+            if (atEnd != NULL) return DRFLAC_FALSE;
             continue;
         }
         crc8 = drflac_crc8(crc8, channelAssignment, 4);
@@ -5204,6 +5220,7 @@ static drflac_bool32 drflac__read_next_flac_frame_header(drflac_bs* bs, drflac_u
             return DRFLAC_FALSE;
         }
         if (bitsPerSample == 3) {
+            if (atEnd != NULL) return DRFLAC_FALSE;
             continue;
         }
         crc8 = drflac_crc8(crc8, bitsPerSample, 3);
@@ -5213,6 +5230,7 @@ static drflac_bool32 drflac__read_next_flac_frame_header(drflac_bs* bs, drflac_u
             return DRFLAC_FALSE;
         }
         if (reserved == 1) {
+            if (atEnd != NULL) return DRFLAC_FALSE;
             continue;
         }
         crc8 = drflac_crc8(crc8, reserved, 1);
@@ -5226,6 +5244,7 @@ static drflac_bool32 drflac__read_next_flac_frame_header(drflac_bs* bs, drflac_u
                 if (result == DRFLAC_AT_END) {
                     return DRFLAC_FALSE;
                 } else {
+                    if (atEnd != NULL) return DRFLAC_FALSE;
                     continue;
                 }
             }
@@ -5238,6 +5257,7 @@ static drflac_bool32 drflac__read_next_flac_frame_header(drflac_bs* bs, drflac_u
                 if (result == DRFLAC_AT_END) {
                     return DRFLAC_FALSE;
                 } else {
+                    if (atEnd != NULL) return DRFLAC_FALSE;
                     continue;
                 }
             }
@@ -5269,6 +5289,7 @@ static drflac_bool32 drflac__read_next_flac_frame_header(drflac_bs* bs, drflac_u
                 make it 17 bits and therefore too big. So this is no frame header but a sync code inside the audio data: keep looking. Giving up here ends
                 the search of a seek that landed in the middle of a frame, and the seek falls back to decoding from the start of the file.
                 */
+                if (atEnd != NULL) return DRFLAC_FALSE;
                 continue;
             }
             header->blockSizeInPCMFrames += 1;
@@ -5298,6 +5319,7 @@ static drflac_bool32 drflac__read_next_flac_frame_header(drflac_bs* bs, drflac_u
             crc8 = drflac_crc8(crc8, header->sampleRate, 16);
             header->sampleRate *= 10;
         } else {
+            if (atEnd != NULL) return DRFLAC_FALSE;
             continue;  /* Invalid. Assume an invalid block. */
         }
 
@@ -5311,6 +5333,7 @@ static drflac_bool32 drflac__read_next_flac_frame_header(drflac_bs* bs, drflac_u
 
         if (streaminfoBitsPerSample != 0 && header->bitsPerSample != streaminfoBitsPerSample) {
             /* A different bitsPerSample than STREAMINFO: a sync code inside the audio data, not a frame header. Keep looking, as above. Relaxed mode has no STREAMINFO and passes 0. */
+            if (atEnd != NULL) return DRFLAC_FALSE;
             continue;
         }
 
@@ -5320,12 +5343,18 @@ static drflac_bool32 drflac__read_next_flac_frame_header(drflac_bs* bs, drflac_u
 
 #ifndef DR_FLAC_NO_CRC
         if (header->crc8 != crc8) {
+            if (atEnd != NULL) return DRFLAC_FALSE;
             continue;    /* CRC mismatch. Loop back to the top and find the next sync code. */
         }
 #endif
         return DRFLAC_TRUE;
     }
 }
+static drflac_bool32 drflac__read_next_flac_frame_header(drflac_bs* bs, drflac_uint8 streaminfoBitsPerSample, drflac_frame_header* header)
+{
+    return drflac__read_flac_frame_header(bs, streaminfoBitsPerSample, header, NULL);
+}
+
 
 static drflac_bool32 drflac__read_subframe_header(drflac_bs* bs, drflac_subframe* pSubframe)
 {

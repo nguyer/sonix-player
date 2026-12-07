@@ -79,6 +79,37 @@ static bool owned(job_t *job,const offline_file_t *file,struct stat *st){
  const char *dot=strrchr(file->path,'.');if(!dot || strlen(dot+1)>=sizeof(song.suffix))return false;strcpy(song.suffix,dot+1);
  char expected[512];return subsoniccache_path(&job->client,&song,job->root,expected,sizeof(expected)) && !strcmp(expected,file->path);
 }
+static bool needs_refresh(const offline_file_t *file) {
+ return file->bytes>0 && file->remote_bytes>0 && file->stamp!=file->remote_bytes;
+}
+
+typedef struct {
+ char (*ids)[128];
+ int count, capacity;
+} download_plan_t;
+
+// Rows are visited in ID order, so the download subset stays sorted.
+static bool plan_add(download_plan_t *plan,const char *id) {
+ if(plan->count==plan->capacity){
+  if(plan->capacity>INT_MAX/2)return false;
+  int capacity=plan->capacity?plan->capacity*2:32;
+  if((size_t)capacity>SIZE_MAX/sizeof(*plan->ids))return false;
+  void *ids=realloc(plan->ids,(size_t)capacity*sizeof(*plan->ids));
+  if(!ids)return false;
+  plan->ids=ids;plan->capacity=capacity;
+ }
+ snprintf(plan->ids[plan->count++],sizeof(*plan->ids),"%.127s",id);
+ return true;
+}
+
+static int compare_id(const void *left,const void *right){return strcmp(left,right);}
+
+static void adjust_download_total(int delta) {
+ if(!delta)return;
+ pthread_mutex_lock(&status_lock);status.total+=delta;pthread_mutex_unlock(&status_lock);
+ notify_job();
+}
+
 static bool pin(const char *path){char marker[560];snprintf(marker,sizeof(marker),"%s.offline",path);FILE *f=fopen(marker,"w");if(!f)return false;bool ok=fputs("SONIX-OFFLINE-1\n",f)>=0;if(fclose(f)!=0)ok=false;if(ok){snprintf(marker,sizeof(marker),"%s.temporary",path);unlink(marker);}return ok;}
 static void cleanup(job_t *job){
  for(int offset=0;!atomic_load(&cancelled);){
@@ -98,9 +129,13 @@ static void cleanup(job_t *job){
 static long long offline_millis(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return (long long)t.tv_sec*1000+t.tv_nsec/1000000;}
 static void *worker(void *arg){
  thread_be_low_priority("Navidrome offline sync");
- job_t *job=arg;bool ok=true;long long began=offline_millis();int cached=0,fetches=0;
+ job_t *job=arg;bool ok=true;long long began=offline_millis();int cached=0,fetches=0,rejected=0;
+ download_plan_t plan={0};
  message(job->refresh?tr("navidrome_refreshing_navidrome_catalog"):tr("navidrome_checking_offline_downloads"));
- if(job->refresh && subsoniccatalog_sync(&job->client,job->root,&cancelled)<0)ok=false;
+ if(job->refresh){
+  ok=subsoniccatalog_sync(&job->client,job->root,&cancelled)>=0;
+  if(ok)message(tr("navidrome_checking_offline_downloads"));
+ }
  char (*ids)[128]=NULL;int extra_count=0;
  if(ok && job->options.mode==OFFLINE_SELECTIVE)ok=extras(job,&ids,&extra_count);
  if(ok)ok=library_offline_plan(job->source,job->options.mode==OFFLINE_MIRROR,(const char (*)[128])ids,extra_count);
@@ -108,30 +143,41 @@ static void *worker(void *arg){
  if(!ok){message(job->client.error[0]?job->client.error:tr("navidrome_cannot_prepare_offline_sync_previous_downloads_were_kept"));goto finished;}
  // Reconcile actual storage before enforcing the budget. Unpinned cached files
  // are promoted only after their size fits, rather than silently exceeding it.
- int total=0;
- for(int offset=0;ok;offset+=20){
+ for(int offset=0;ok && !atomic_load(&cancelled);offset+=20){
   offline_file_t files[20];int n=library_offline_files(job->source,offset,files,20);
   if(n<0){ok=false;message(tr("navidrome_cannot_prepare_offline_sync_previous_downloads_were_kept"));break;}
-  for(int i=0;i<n;++i){
-   if(files[i].wanted)++total;
+  for(int i=0;i<n && !atomic_load(&cancelled);++i){
+   struct stat st;
+   bool valid=(files[i].wanted || files[i].bytes>0) && owned(job,&files[i],&st) && st.st_size>0;
+   if(files[i].wanted && files[i].catalog_present && (!valid || needs_refresh(&files[i])) &&
+      !plan_add(&plan,files[i].id)){
+    ok=false;message(tr("navidrome_not_enough_memory_for_the_request"));break;
+   }
    if(files[i].bytes>0){
-    struct stat st;bool valid=owned(job,&files[i],&st);
     long long bytes=valid?st.st_size:0;int state=valid?2:0;
     if((files[i].bytes!=bytes || files[i].status!=state) && !library_offline_note(job->source,files[i].id,bytes,files[i].stamp,state)){ok=false;message(tr("navidrome_cannot_update_offline_storage_accounting"));break;}
    }
   }
   if(n<20)break;
  }
- pthread_mutex_lock(&status_lock);status.total=total;pthread_mutex_unlock(&status_lock);
  if(ok && job->options.cleanup)cleanup(job);
  long long used=library_offline_bytes(job->source);
+ pthread_mutex_lock(&status_lock);status.total=plan.count;status.bytes=used;pthread_mutex_unlock(&status_lock);
+ notify_job();
  for(int offset=0;ok && !atomic_load(&cancelled);offset+=20){
   offline_file_t files[20];int n=library_offline_files(job->source,offset,files,20);
   if(n<0){ok=false;message(tr("navidrome_cannot_prepare_offline_sync_previous_downloads_were_kept"));break;}
-  for(int i=0;ok && i<n && !atomic_load(&cancelled);++i)if(files[i].wanted){
+  for(int i=0;ok && i<n && !atomic_load(&cancelled);++i){
+   bool planned=plan.count && bsearch(files[i].id,plan.ids,(size_t)plan.count,sizeof(*plan.ids),compare_id);
+   if(!files[i].wanted){
+    if(planned)adjust_download_total(-1);
+    continue;
+   }
    if(!files[i].catalog_present){ok=false;message(tr("navidrome_catalog_changed_during_offline_sync_try_again"));break;}
-   struct stat st;bool valid=owned(job,&files[i],&st);
-   bool force=valid && files[i].bytes>0 && files[i].remote_bytes>0 && files[i].stamp!=files[i].remote_bytes;
+   struct stat st;bool valid=owned(job,&files[i],&st) && st.st_size>0;
+   bool force=valid && needs_refresh(&files[i]);
+   bool needs_download=!valid || force;
+   adjust_download_total((int)needs_download-(int)planned);
    long long allowance=job->options.max_bytes?job->options.max_bytes-used+files[i].bytes:LLONG_MAX;
    if((valid && !force && job->options.max_bytes && used-files[i].bytes+st.st_size>job->options.max_bytes) ||
     (!valid && allowance<=0) || (files[i].remote_bytes>0 && (!valid || force) && files[i].remote_bytes>allowance)){
@@ -142,14 +188,17 @@ static void *worker(void *arg){
     if((files[i].bytes!=st.st_size || files[i].stamp!=files[i].remote_bytes || files[i].status!=2) &&
      !library_offline_note(job->source,files[i].id,st.st_size,files[i].remote_bytes,2)){ok=false;message(tr("navidrome_cannot_record_offline_download"));break;}
     used+=st.st_size-files[i].bytes;++cached;
-    pthread_mutex_lock(&status_lock);++status.done;status.bytes=used;pthread_mutex_unlock(&status_lock);
+    pthread_mutex_lock(&status_lock);status.bytes=used;pthread_mutex_unlock(&status_lock);
     if(cached%20==0)notify_job();
     continue;
    }
    library_remote_track_t track;if(!library_remote_get(files[i].path,&track)){ok=false;message(tr("navidrome_catalog_changed_during_offline_sync_try_again"));break;}
    pthread_mutex_lock(&status_lock);snprintf(status.path,sizeof(status.path),"%s",files[i].path);pthread_mutex_unlock(&status_lock);
-   char text[256],path[512];snprintf(text,sizeof(text),tr("navidrome_downloading_track"),track.song.title);message(text);
-   bool fetched=false;
+   char path[512];
+   if(needs_download){
+    char text[256];snprintf(text,sizeof(text),tr("navidrome_downloading_track"),track.song.title);message(text);
+   }
+   bool fetched=false,downloaded=false;
    while(!fetched && !atomic_load(&cancelled)){
     while(atomic_load(&yielding) && !atomic_load(&cancelled))usleep(100000);
     if(atomic_load(&cancelled))break;
@@ -158,30 +207,49 @@ static void *worker(void *arg){
     if(atomic_load(&yielding) || atomic_load(&cancelled)){streamturn_release();continue;}
     atomic_store(&transferring,true);
     ++fetches;
-    fetched=subsoniccache_fetch_offline(&job->client,&track.song,job->root,path,sizeof(path),allowance,job->options.reserve_bytes,force,&interrupted);
+    fetched=subsoniccache_fetch_offline(&job->client,&track.song,job->root,path,sizeof(path),allowance,job->options.reserve_bytes,force,&interrupted,&downloaded);
     atomic_store(&transferring,false);streamturn_release();
     if(!fetched && serial==atomic_load(&yield_serial)){
-     ok=false;message(job->client.error);
-     fprintf(stderr,"Navidrome offline track failed: %.210s; %s\n",track.song.title,job->client.error);break;
+     fprintf(stderr,"Navidrome offline track failed: %.210s; %s\n",track.song.title,job->client.error);
+     if(job->client.download_failed_integrity)++rejected;
+     else {ok=false;message(job->client.error);}
+     break;
     }
    }
-   if(fetched){
+   if(!fetched){
+    pthread_mutex_lock(&status_lock);status.path[0]=0;pthread_mutex_unlock(&status_lock);notify_job();
+   }else{
     if(stat(path,&st)!=0 || !pin(path) || !library_offline_note(job->source,files[i].id,st.st_size,track.song.size_bytes,2)){ok=false;message(tr("navidrome_cannot_record_offline_download_try_again"));break;}
     used+=st.st_size-files[i].bytes;
-    pthread_mutex_lock(&status_lock);++status.done;status.bytes=used;status.path[0]=0;pthread_mutex_unlock(&status_lock);notify_job();
+    pthread_mutex_lock(&status_lock);
+    status.total+=(int)downloaded-(int)needs_download;
+    if(downloaded)++status.done;
+    status.bytes=used;status.path[0]=0;
+    pthread_mutex_unlock(&status_lock);notify_job();
    }
   }
   if(n<20)break;
  }
  if(atomic_load(&cancelled))message(tr("navidrome_offline_sync_stopped_completed_downloads_were_kept"));
- else if(ok){library_offline_complete(job->source,time(NULL));message(tr("navidrome_offline_sync_complete"));}
+ else if(ok && rejected){
+  const char *key="navidrome_some_flac_downloads_failed";
+  const char *format=tr(key);
+  if(!strcmp(format,key))format="FLAC download verification failed (%d). Sync again to retry.";
+  char text[256];snprintf(text,sizeof(text),format,rejected);message(text);
+  ok=false;
+ }
+ else if(ok){
+  pthread_mutex_lock(&status_lock);status.total=status.done;pthread_mutex_unlock(&status_lock);
+  library_offline_complete(job->source,time(NULL));message(tr("navidrome_offline_sync_complete"));
+ }
 finished:
+ free(plan.ids);
  pthread_mutex_lock(&status_lock);
  status.result=atomic_load(&cancelled)?SUBSONIC_OFFLINE_STOPPED:
      ok?SUBSONIC_OFFLINE_COMPLETE:SUBSONIC_OFFLINE_FAILED;
  subsonic_offline_status_t final=status;
  pthread_mutex_unlock(&status_lock);
- fprintf(stderr,"Navidrome offline result: %s; %d/%d tracks, %lld bytes; limit %lld, reserve %lld\n",
+ fprintf(stderr,"Navidrome offline result: %s; %d/%d downloads, %lld bytes; limit %lld, reserve %lld\n",
      final.message,final.done,final.total,final.bytes,
      (long long)job->options.max_bytes,(long long)job->options.reserve_bytes);
  fprintf(stderr,"Navidrome offline sync: %d cached, %d fetch/promote operations, %lld ms%s\n",cached,fetches,offline_millis()-began,atomic_load(&cancelled)?" (cancelled)":"");

@@ -28,12 +28,6 @@
 #define DR_MP3_IMPLEMENTATION
 #include "dr_mp3.h"
 
-// Nothing here wants a FLAC picture's bytes from dr_flac: the tag reader skips
-// them, and the album art reader finds them on its own (albumart.c). Without
-// this, every metadata read of a FLAC copies its whole PICTURE block into
-// memory first.
-#define DR_FLAC_NO_PICTURE_METADATA_MALLOC
-#define DR_FLAC_IMPLEMENTATION
 #include "dr_flac.h"
 
 #include "stb_vorbis_decl.h"

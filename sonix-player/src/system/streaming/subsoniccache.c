@@ -69,7 +69,10 @@ static void tag(FILE *f, const char *key, const char *value) {
 }
 
 static bool cache_fetch(subsonic_client_t *c,const subsonic_song_t *song,
- const char *root,char *path,size_t size,bool offline,int64_t allowance,int64_t reserve,bool force,const atomic_bool *cancel) {
+ const char *root,char *path,size_t size,bool offline,int64_t allowance,int64_t reserve,bool force,
+ const atomic_bool *cancel,bool *downloaded) {
+    if(downloaded)*downloaded=false;
+    c->download_failed_integrity=false;
 	c->error[0] = 0;
 	path[0] = 0;
 	if (!root || !*root || !song->id[0]) return fail(c, tr("navidrome_music_storage_is_unavailable"));
@@ -151,15 +154,16 @@ static bool cache_fetch(subsonic_client_t *c,const subsonic_song_t *song,
 		return fail(c, tr("navidrome_cannot_finish_saving_the_downloaded_song"));
 	}
 	strcpy(path, target);
+    if(downloaded)*downloaded=true;
 	return true;
 }
 
 bool subsoniccache_fetch(subsonic_client_t *c,const subsonic_song_t *song,const char *root,char *path,size_t size) {
- return cache_fetch(c,song,root,path,size,false,512LL*1024*1024,0,false,NULL);
+ return cache_fetch(c,song,root,path,size,false,512LL*1024*1024,0,false,NULL,NULL);
 }
 bool subsoniccache_fetch_offline(subsonic_client_t *c,const subsonic_song_t *song,const char *root,char *path,size_t size,
- int64_t allowance,int64_t reserve,bool force,const atomic_bool *cancel) {
- return cache_fetch(c,song,root,path,size,true,allowance,reserve,force,cancel);
+ int64_t allowance,int64_t reserve,bool force,const atomic_bool *cancel,bool *downloaded) {
+ return cache_fetch(c,song,root,path,size,true,allowance,reserve,force,cancel,downloaded);
 }
 
 bool subsoniccache_is_temporary(const char *path){

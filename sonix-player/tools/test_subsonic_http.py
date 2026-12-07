@@ -21,6 +21,12 @@ with wave.open(audio_buffer, "wb") as wav:
     wav.writeframes(b"\x00\x00" * 44100 * 14)
 audio_bytes = audio_buffer.getvalue()
 download_count = 0
+flac_frames = bytes.fromhex("fff8190800ba00000030b2fff8190801bd0000005cca")
+# A valid two-frame native FLAC with padding that crosses the writer queue.
+flac_header = bytes.fromhex("664c61430000002200c000c00000000000000ac440f0000001800000000000000000000000000000000081040000")
+flac_payload = flac_header + bytes(262144) + flac_frames
+flac_attempts = dict.fromkeys(("flac-retry", "flac-reordered", "flac-interrupted-once", "flac-interrupted"), 0)
+
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -70,6 +76,23 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_header("Location", "/must-not-follow")
                     self.end_headers()
                     return
+                if song_id in flac_attempts:
+                    flac_attempts[song_id] += 1
+                    payload = flac_payload
+                    if song_id == "flac-reordered":
+                        payload = payload[:-22] + flac_frames[11:] + flac_frames[:11]
+                    elif song_id == "flac-retry" and flac_attempts[song_id] == 1:
+                        payload = payload[:-1] + bytes([payload[-1] ^ 1])
+                    elif song_id == "flac-interrupted" or (
+                        song_id == "flac-interrupted-once" and flac_attempts[song_id] == 1
+                    ):
+                        payload = payload[:-1]
+                    self.send_response(200)
+                    self.send_header("Content-Type", "audio/flac")
+                    self.send_header("Content-Length", str(len(flac_payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
                 payload = b'{"subsonic-response":{"status":"failed"}}' if song_id == "api-error" else audio_bytes
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json" if song_id == "api-error" else "audio/wav")
@@ -117,7 +140,7 @@ with tempfile.TemporaryDirectory(prefix="sonix-http-test-") as directory:
     subprocess.run([
         "cc", "-Wall", "-Wextra", "-Werror", "-g", "-ffunction-sections", "-Wl,--gc-sections", "-DHOST_BUILD=1", "-I.",
         "tools/test_subsonic_http.c", "src/system/streaming/subsonic.c",
-        "src/system/streaming/subsoniccache.c",
+        "src/system/streaming/subsoniccache.c", "src/system/decode/flacverify.c",
         "src/system/core/json.c", "src/system/core/md5.c",
         "src/system/net/http.c", "src/system/net/tls.c",
         "-pthread", "-ldl", "-Wl,--wrap=opendir", "-Wl,--wrap=statvfs", "-Wl,--wrap=http_stream_read", "-Wl,--wrap=fwrite", "-o", executable,
@@ -129,7 +152,11 @@ with tempfile.TemporaryDirectory(prefix="sonix-http-test-") as directory:
         subprocess.run([executable, f"http://127.0.0.1:{server.server_port}/navidrome", directory],
                        check=True, timeout=30)
         assert not errors, errors
-        assert len(seen_salts) == 16
+        assert len(seen_salts) == 26
+        assert flac_attempts == {"flac-retry": 2, "flac-reordered": 3,
+                                 "flac-interrupted-once": 2, "flac-interrupted": 3}
+        assert (Path(directory) / "after-interruption.flac").read_bytes() == flac_payload
+        assert (Path(directory) / "retried.flac").read_bytes() == flac_payload
         assert download_count == 7
         cached = list(Path(directory).glob(".local/subsonic-cache/*.wav"))
         assert len(cached) == 3
