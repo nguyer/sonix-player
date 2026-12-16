@@ -16,6 +16,9 @@
 #include "src/system/core/md5.h"
 #include "src/system/net/http.h"
 #include "src/system/decode/flacverify.h"
+#ifndef HOST_BUILD
+#include "src/system/device/sysinfo.h"
+#endif
 
 static pthread_mutex_t availability_lock=PTHREAD_MUTEX_INITIALIZER;
 static struct {char server[512],username[128];bool available;} servers[4];
@@ -477,7 +480,14 @@ static bool download_attempt(subsonic_client_t *c,const char *params,const char 
     long long receive_ns=0,write_ns=0,space_ns=0,writer_cpu_ns=0,queue_wait_ns=0;
     unsigned reads=0;
 	http_stream_t stream;
-	if (!http_stream_post_open(&stream, url, form, 15)) {
+	int tcp_mss = 0;
+#ifndef HOST_BUILD
+	// Smaller segments avoided FLAC corruption on the R1's Wi-Fi path in testing.
+	if (!strcmp(sysinfo_device_name(), "HiBy R1")) {
+		tcp_mss = 1200;
+	}
+#endif
+	if (!http_stream_post_open_with_mss(&stream, url, form, 15, tcp_mss)) {
 		note_server(c,false);
 		transfer_close_stream(&stream);
 		return fail(c, tr("navidrome_cannot_download_the_song_check_access_and_use_the_final_server_url"));

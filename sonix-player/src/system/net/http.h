@@ -179,6 +179,11 @@ bool http_stream_open(http_stream_t *st, const char *url, int timeout_secs);
 // HTTP/1.0 requests require an unchunked, connection-close response.
 bool http_stream_post_open(http_stream_t *st, const char *url, const char *form, int timeout_secs);
 
+// Optionally requests a TCP maximum segment size before connecting. Zero
+// uses the socket default, which also applies if the option is rejected.
+bool http_stream_post_open_with_mss(http_stream_t *st, const char *url, const char *form, int timeout_secs,
+								   int tcp_mss);
+
 // Reads up to `len` bytes of *audio* into buf: any ICY metadata blocks in the
 // way are consumed and parsed out, never handed to the caller. Returns the
 // number of bytes read, 0 at end of stream, -1 on error.

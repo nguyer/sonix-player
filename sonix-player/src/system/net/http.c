@@ -192,7 +192,7 @@ static void dns_follow_resolv_conf(void) {
 // A socket with both directions bounded by `timeout_secs`. The receive timeout
 // is what keeps a station that goes quiet from holding the radio thread: the
 // read comes back EAGAIN and the caller can give up.
-static int connect_to(const char *host, int port, int timeout_secs) {
+static int connect_to(const char *host, int port, int timeout_secs, int tcp_mss) {
 	char service[16];
 	snprintf(service, sizeof(service), "%d", port);
 
@@ -222,6 +222,11 @@ static int connect_to(const char *host, int port, int timeout_secs) {
 		struct timeval tv = {.tv_sec = timeout_secs, .tv_usec = 0};
 		setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 		setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+		// Linux advertises this MSS to the peer when it is set before connect.
+		if (tcp_mss > 0 && setsockopt(fd, IPPROTO_TCP, TCP_MAXSEG, &tcp_mss, sizeof(tcp_mss)) < 0) {
+			fprintf(stderr, "http: could not set TCP MSS to %d: %s\n", tcp_mss, strerror(errno));
+		}
 
 		if (connect(fd, a->ai_addr, a->ai_addrlen) == 0) {
 			break;
@@ -293,14 +298,14 @@ static void conn_close(conn_t *c) {
 // the reason a handshake failed, which is worth carrying up: "expired
 // certificate" almost always means the device clock is wrong, and that is
 // something the user can fix.
-static bool conn_open(conn_t *c, const url_t *u, int timeout_secs, char *err, size_t err_size) {
+static bool conn_open(conn_t *c, const url_t *u, int timeout_secs, int tcp_mss, char *err, size_t err_size) {
 	c->fd = -1;
 	c->tls = NULL;
 	if (err && err_size) {
 		err[0] = 0;
 	}
 
-	c->fd = connect_to(u->host, u->port, timeout_secs);
+	c->fd = connect_to(u->host, u->port, timeout_secs, tcp_mss);
 	if (c->fd < 0) {
 		fprintf(stderr, "http: cannot reach %s:%d (%s)\n", u->host, u->port,
 				http_last_error() ? http_last_error() : "?");
@@ -631,7 +636,7 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 	}
 
 	conn_t conn;
-	if (!conn_open(&conn, u, timeout_secs, err, err_size)) {
+	if (!conn_open(&conn, u, timeout_secs, 0, err, err_size)) {
 		return false;
 	}
 
@@ -869,7 +874,7 @@ static conn_t stream_conn(http_stream_t *st) {
 }
 
 static bool stream_open_once(http_stream_t *st, const char *url, int timeout_secs, int *status_out,
-							 char *location, size_t location_size, const char *form) {
+							 char *location, size_t location_size, const char *form, int tcp_mss) {
 	url_t u;
 	if (!url_parse(url, &u)) {
 		return false;
@@ -877,7 +882,7 @@ static bool stream_open_once(http_stream_t *st, const char *url, int timeout_sec
 
 	conn_t conn;
 	char err[192] = "";
-	if (!conn_open(&conn, &u, timeout_secs, err, sizeof(err))) {
+	if (!conn_open(&conn, &u, timeout_secs, tcp_mss, err, sizeof(err))) {
 		return false;
 	}
 
@@ -974,7 +979,7 @@ bool http_stream_open(http_stream_t *st, const char *url, int timeout_secs) {
 	for (int hop = 0; hop <= HTTP_MAX_REDIRECTS; hop++) {
 		int status = 0;
 		char location[2048] = "";
-		if (stream_open_once(st, current, timeout_secs, &status, location, sizeof(location), NULL)) {
+		if (stream_open_once(st, current, timeout_secs, &status, location, sizeof(location), NULL, 0)) {
 			return true;
 		}
 		if (status < 300 || status >= 400 || !location[0]) {
@@ -997,6 +1002,11 @@ bool http_stream_open(http_stream_t *st, const char *url, int timeout_secs) {
 }
 
 bool http_stream_post_open(http_stream_t *st, const char *url, const char *form, int timeout_secs) {
+	return http_stream_post_open_with_mss(st, url, form, timeout_secs, 0);
+}
+
+bool http_stream_post_open_with_mss(http_stream_t *st, const char *url, const char *form, int timeout_secs,
+								   int tcp_mss) {
 	if (!st || !url || !form) return false;
 	memset(st, 0, sizeof(*st));
 	st->fd = -1;
@@ -1004,7 +1014,7 @@ bool http_stream_post_open(http_stream_t *st, const char *url, const char *form,
 	int status = 0;
 	char location[2048];
 	// Authenticated forms must not be replayed to a redirect destination.
-	return stream_open_once(st, url, timeout_secs, &status, location, sizeof(location), form);
+	return stream_open_once(st, url, timeout_secs, &status, location, sizeof(location), form, tcp_mss);
 }
 
 // Reads exactly `len` raw bytes (lead buffer first, then the socket).
