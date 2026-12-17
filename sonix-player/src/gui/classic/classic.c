@@ -71,7 +71,7 @@ static void render(void) {
         lv_obj_set_style_bg_grad_color(v->rows[i],lv_color_hex(active?0x084a9c:0xffffff),0);
         lv_obj_set_style_bg_grad_dir(v->rows[i],active?LV_GRAD_DIR_VER:LV_GRAD_DIR_NONE,0);
         lv_obj_set_style_text_color(v->labels[i],lv_color_hex(active?0xffffff:0x171717),0);
-        lv_obj_set_style_text_color(arv->rows[i],lv_color_hex(active?0xffffff:0x444444),0);
+        lv_obj_set_style_text_color(v->arrows[i],lv_color_hex(active?0xffffff:0x444444),0);
     }
 }
 static void slide_x(void *obj,int32_t x) { lv_obj_set_x(obj,x); }
@@ -239,7 +239,7 @@ void classic_init(gui_config_t *cfg) {
         }
     }
     lv_obj_set_hidden(views[1].panel,true);
-    d-=d%2; radius=d/2;
+    radius=d/2;
     wheel=box(screen,(w-d)/2,top+menu_height+8,d,d,0xf6f6f4,LV_RADIUS_CIRCLE);
     lv_obj_set_style_border_width(wheel,2,0);
     lv_obj_set_style_border_color(wheel,lv_color_hex(0xb2b5b8),0);
