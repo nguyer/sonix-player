@@ -15,7 +15,13 @@
 #include <stdint.h>
 #include <string.h>
 
-static lv_obj_t *screen, *wheel, *title, *rows[6], *labels[6], *arrows[6];
+static lv_obj_t *screen, *wheel, *viewport;
+typedef struct {
+    lv_obj_t *panel, *title, *rows[6], *labels[6], *arrows[6];
+} menu_view_t;
+static menu_view_t views[2];
+static int active_view, menu_width, menu_height;
+static bool sliding;
 static classic_wheel_t gesture;
 static int radius, page, selected[3];
 static const char *const names[][6] = {
@@ -54,20 +60,59 @@ static lv_obj_t *text(lv_obj_t *parent,const char *s,const lv_font_t *font,unsig
     return o;
 }
 static void render(void) {
-    lv_label_set_text(title,titles[page]);
+    menu_view_t *v=&views[active_view];
+    lv_label_set_text(v->title,titles[page]);
     for(int i=0;i<6;i++) {
         bool visible=i<counts[page], active=i==selected[page];
-        lv_obj_set_hidden(rows[i],!visible);
+        lv_obj_set_hidden(v->rows[i],!visible);
         if(!visible) continue;
-        lv_label_set_text(labels[i],names[page][i]);
-        lv_obj_set_style_bg_color(rows[i],lv_color_hex(active?0x1769ca:0xffffff),0);
-        lv_obj_set_style_bg_grad_color(rows[i],lv_color_hex(active?0x084a9c:0xffffff),0);
-        lv_obj_set_style_bg_grad_dir(rows[i],active?LV_GRAD_DIR_VER:LV_GRAD_DIR_NONE,0);
-        lv_obj_set_style_text_color(labels[i],lv_color_hex(active?0xffffff:0x171717),0);
-        lv_obj_set_style_text_color(arrows[i],lv_color_hex(active?0xffffff:0x444444),0);
+        lv_label_set_text(v->labels[i],names[page][i]);
+        lv_obj_set_style_bg_color(v->rows[i],lv_color_hex(active?0x1769ca:0xffffff),0);
+        lv_obj_set_style_bg_grad_color(v->rows[i],lv_color_hex(active?0x084a9c:0xffffff),0);
+        lv_obj_set_style_bg_grad_dir(v->rows[i],active?LV_GRAD_DIR_VER:LV_GRAD_DIR_NONE,0);
+        lv_obj_set_style_text_color(v->labels[i],lv_color_hex(active?0xffffff:0x171717),0);
+        lv_obj_set_style_text_color(arv->rows[i],lv_color_hex(active?0xffffff:0x444444),0);
     }
 }
-static void enter_page(int p) { page=p; selected[p]=0; render(); }
+static void slide_x(void *obj,int32_t x) { lv_obj_set_x(obj,x); }
+static void finish_slide(lv_anim_t *a) {
+    (void)a;
+    lv_obj_set_hidden(views[1-active_view].panel,true);
+    lv_obj_set_x(views[active_view].panel,0);
+    sliding=false;
+}
+static void stop_slide(void) {
+    for(int i=0;i<2;i++) lv_anim_delete(views[i].panel,slide_x);
+    lv_obj_set_hidden(views[1-active_view].panel,true);
+    lv_obj_set_x(views[active_view].panel,0);
+    sliding=false;
+}
+static void animate_panel(lv_obj_t *obj,int from,int to,bool finish) {
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a,obj);
+    lv_anim_set_exec_cb(&a,slide_x);
+    lv_anim_set_values(&a,from,to);
+    lv_anim_set_duration(&a,200);
+    lv_anim_set_path_cb(&a,lv_anim_path_ease_in_out);
+    if(finish) lv_anim_set_completed_cb(&a,finish_slide);
+    lv_anim_start(&a);
+}
+static void navigate(int p,bool forward) {
+    if(sliding || p==page) return;
+    int old=active_view;
+    active_view=1-active_view;
+    page=p;
+    if(forward) selected[p]=0;
+    render();
+    int dir=forward?1:-1;
+    lv_obj_set_x(views[active_view].panel,dir*menu_width);
+    lv_obj_set_hidden(views[active_view].panel,false);
+    sliding=true;
+    animate_panel(views[old].panel,0,-dir*menu_width,false);
+    animate_panel(views[active_view].panel,dir*menu_width,0,true);
+}
+static void enter_page(int p) { stop_slide(); page=p; selected[p]=0; render(); }
 static void enable(bool enabled) {
     config_set_bool("ui","classic_frontend",enabled);
     if(!config_save()) {
@@ -86,11 +131,11 @@ static void select_item(void) {
     int n=selected[page];
     if(page==0) {
         switch(n) {
-        case 0: enter_page(1); break;
+        case 0: navigate(1,true); break;
         case 1: coverflow_open(); break;
         case 2: switch_screen(streaming_screen); break;
         case 3: switch_screen(wireless_screen); break;
-        case 4: enter_page(2); break;
+        case 4: navigate(2,true); break;
         case 5: player_sheet_open(false); break;
         }
     } else if(page==1) {
@@ -108,8 +153,9 @@ static void select_item(void) {
     }
 }
 static void button(classic_button_t b) {
+    if(sliding && (b==CLASSIC_MENU || b==CLASSIC_SELECT)) return;
     switch(b) {
-    case CLASSIC_MENU: if(page!=0) {page=0;render();} break;
+    case CLASSIC_MENU: if(page!=0) navigate(0,false); break;
     case CLASSIC_SELECT: select_item(); break;
     case CLASSIC_PREV: player_key_prev(); break;
     case CLASSIC_NEXT: player_key_next(); break;
@@ -119,6 +165,7 @@ static void button(classic_button_t b) {
 }
 static void wheel_event(lv_event_t *e) {
     lv_event_code_t code=lv_event_get_code(e);
+    if(sliding) {classic_wheel_cancel(&gesture);return;}
     if(code==LV_EVENT_PRESS_LOST) {classic_wheel_cancel(&gesture);return;}
     lv_indev_t *in=lv_indev_active();
     if(!in) {classic_wheel_cancel(&gesture);return;}
@@ -150,9 +197,10 @@ static void wheel_event(lv_event_t *e) {
 }
 static void shown(lv_event_t *e) {
     (void)e;
-    topbar_set_hidden(true);
+    topbar_set_hidden(false);
     back_btn_sync_visibility();
     classic_wheel_cancel(&gesture);
+    stop_slide();
     render();
 }
 void classic_init(gui_config_t *cfg) {
@@ -164,26 +212,35 @@ void classic_init(gui_config_t *cfg) {
     lv_obj_set_style_bg_grad_dir(screen,LV_GRAD_DIR_HOR,0);
     lv_obj_set_style_bg_opa(screen,LV_OPA_COVER,0);
     lv_obj_set_scrollable(screen,false);
-    int bezel=18, lcdh=(h*44)/100, lcdw=w-2*bezel;
-    lv_obj_t *frame=box(screen,bezel,20,lcdw,lcdh,0x24272b,12);
-    lv_obj_t *lcd=box(frame,7,7,lcdw-14,lcdh-14,0xffffff,4);
-    int inner=lcdw-14, rowh=(lcdh-14-42)/6;
-    lv_obj_t *header=box(lcd,0,0,inner,42,0xe8ecf1,0);
-    lv_obj_set_style_bg_grad_color(header,lv_color_hex(0xaeb7c2),0);
-    lv_obj_set_style_bg_grad_dir(header,LV_GRAD_DIR_VER,0);
-    title=text(header,"Sonix Classic",&font_ui_24_bold,0x171717);
-    lv_obj_align(title,LV_ALIGN_LEFT_MID,10,0);
-    for(int i=0;i<6;i++) {
-        rows[i]=box(lcd,0,42+i*rowh,inner,rowh,0xffffff,0);
-        labels[i]=text(rows[i],"",&font_ui_24_bold,0x171717);
-        lv_obj_align(labels[i],LV_ALIGN_LEFT_MID,10,0);
-        arrows[i]=text(rows[i],">",&font_ui_24_bold,0x444444);
-        lv_obj_align(arrows[i],LV_ALIGN_RIGHT_MID,-12,0);
+    // Reserve the actual Sonix status bar, not a simulated bezel.
+    int top=cfg->top_bar_height;
+    int d=w*90/100;
+    int max_d=h-top-260-16;
+    if(d>max_d) d=max_d;
+    d-=d%2;
+    menu_width=w;
+    menu_height=h-top-d-16;
+    viewport=box(screen,0,top,w,menu_height,0xffffff,0);
+    int rowh=(menu_height-42)/6;
+    for(int j=0;j<2;j++) {
+        menu_view_t *v=&views[j];
+        v->panel=box(viewport,0,0,w,menu_height,0xffffff,0);
+        lv_obj_t *header=box(v->panel,0,0,w,42,0xe8ecf1,0);
+        lv_obj_set_style_bg_grad_color(header,lv_color_hex(0xaeb7c2),0);
+        lv_obj_set_style_bg_grad_dir(header,LV_GRAD_DIR_VER,0);
+        v->title=text(header,"Sonix Classic",&font_ui_24_bold,0x171717);
+        lv_obj_align(v->title,LV_ALIGN_LEFT_MID,15,0);
+        for(int i=0;i<6;i++) {
+            v->rows[i]=box(v->panel,0,42+i*rowh,w,rowh,0xffffff,0);
+            v->labels[i]=text(v->rows[i],"",&font_ui_24_bold,0x171717);
+            lv_obj_align(v->labels[i],LV_ALIGN_LEFT_MID,15,0);
+            v->arrows[i]=text(v->rows[i],">",&font_ui_24_bold,0x444444);
+            lv_obj_align(v->arrows[i],LV_ALIGN_RIGHT_MID,-15,0);
+        }
     }
-    int d=w*76/100, available=h-(20+lcdh)-28;
-    if(d>available) d=available;
+    lv_obj_set_hidden(views[1].panel,true);
     d-=d%2; radius=d/2;
-    wheel=box(screen,(w-d)/2,20+lcdh+(h-20-lcdh-d)/2,d,d,0xf6f6f4,LV_RADIUS_CIRCLE);
+    wheel=box(screen,(w-d)/2,top+menu_height+8,d,d,0xf6f6f4,LV_RADIUS_CIRCLE);
     lv_obj_set_style_border_width(wheel,2,0);
     lv_obj_set_style_border_color(wheel,lv_color_hex(0xb2b5b8),0);
     lv_obj_set_style_border_opa(wheel,LV_OPA_COVER,0);
