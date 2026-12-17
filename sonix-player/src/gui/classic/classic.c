@@ -17,7 +17,7 @@
 
 static lv_obj_t *screen, *wheel, *viewport;
 typedef struct {
-    lv_obj_t *panel, *title, *rows[6], *labels[6], *arrows[6];
+    lv_obj_t *panel, *rows[6], *labels[6], *arrows[6];
 } menu_view_t;
 static menu_view_t views[2];
 static int active_view, menu_width, menu_height;
@@ -61,7 +61,7 @@ static lv_obj_t *text(lv_obj_t *parent,const char *s,const lv_font_t *font,unsig
 }
 static void render(void) {
     menu_view_t *v=&views[active_view];
-    lv_label_set_text(v->title,titles[page]);
+    topbar_set_page_title(screen,titles[page]);
     for(int i=0;i<6;i++) {
         bool visible=i<counts[page], active=i==selected[page];
         lv_obj_set_hidden(v->rows[i],!visible);
@@ -221,17 +221,12 @@ void classic_init(gui_config_t *cfg) {
     menu_width=w;
     menu_height=h-top-d-16;
     viewport=box(screen,0,top,w,menu_height,0xffffff,0);
-    int rowh=(menu_height-42)/6;
+    int rowh=menu_height/6;
     for(int j=0;j<2;j++) {
         menu_view_t *v=&views[j];
         v->panel=box(viewport,0,0,w,menu_height,0xffffff,0);
-        lv_obj_t *header=box(v->panel,0,0,w,42,0xe8ecf1,0);
-        lv_obj_set_style_bg_grad_color(header,lv_color_hex(0xaeb7c2),0);
-        lv_obj_set_style_bg_grad_dir(header,LV_GRAD_DIR_VER,0);
-        v->title=text(header,"Sonix Classic",&font_ui_24_bold,0x171717);
-        lv_obj_align(v->title,LV_ALIGN_LEFT_MID,15,0);
         for(int i=0;i<6;i++) {
-            v->rows[i]=box(v->panel,0,42+i*rowh,w,rowh,0xffffff,0);
+            v->rows[i]=box(v->panel,0,i*rowh,w,rowh,0xffffff,0);
             v->labels[i]=text(v->rows[i],"",&font_ui_24_bold,0x171717);
             lv_obj_align(v->labels[i],LV_ALIGN_LEFT_MID,15,0);
             v->arrows[i]=text(v->rows[i],">",&font_ui_24_bold,0x444444);
