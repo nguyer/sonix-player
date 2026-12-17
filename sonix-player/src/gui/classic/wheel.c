@@ -1,7 +1,7 @@
 #include "wheel.h"
 #include <math.h>
 #define PI 3.14159265358979323846f
-#define STEP (PI / 12.0f)
+#define STEP (PI / 22.5f) /* eight degrees per detent */
 static float distance(float x, float y) { return sqrtf(x*x+y*y); }
 static classic_button_t sector(float x, float y) {
     if (fabsf(x)>fabsf(y)) return x>0?CLASSIC_NEXT:CLASSIC_PREV;
@@ -32,18 +32,23 @@ int classic_wheel_move(classic_wheel_t *w,float x,float y,uint32_t ms) {
     if(delta>PI) delta-=2*PI;
     if(delta<-PI) delta+=2*PI;
     uint32_t dt=ms-w->last_ms;
-    if (!dt) dt=1;
+    if (dt<16) dt=16;
     w->angle=a; w->last_ms=ms;
     w->travel+=fabsf(delta);
     if(w->travel>STEP*.5f) w->rotated=true;
-    w->remainder+=delta;
+    /* Only sustained fast rotation earns a modest extra gain.
+     * Small strokes and the first quarter-turn remain precise. */
+    float speed=fabsf(delta)*1000.0f/dt;
+    float gain=1.0f;
+    if(w->travel>PI/2 && speed>8.0f) {
+        gain += fminf(0.35f,(speed-8.0f)*0.035f);
+    }
+    w->remainder+=delta*gain;
     int steps=(int)(w->remainder/STEP);
     w->remainder-=steps*STEP;
     if(steps) {
         w->rotated=true;
-        float speed=fabsf(delta)*1000.0f/dt;
-        if(speed>12) steps*=3;
-        else if(speed>6) steps*=2;
+
     }
     return steps;
 }
