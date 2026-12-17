@@ -111,6 +111,7 @@ static lv_obj_t *page_title_label;
 static lv_obj_t *page_title_screen;
 static int saved_clock_pos = TOPBAR_CLOCK_CENTER;
 static void page_title_refresh(void);
+static void page_title_gradient_refresh(void);
 static lv_obj_t *bt_icon;   // bluetooth, leftmost of the right-hand group
 static lv_obj_t *wifi_icon; // wifi, between bluetooth and the charge percentage
 static lv_obj_t *container_left;  // volume group (and the clock, when "left")
@@ -766,6 +767,7 @@ void topbar_set_clock_position(int pos) {
 // hand, which has a light and a dark variant and would otherwise keep the one
 // from before the switch until the next poll.
 static void topbar_refresh_theme(void) {
+	page_title_gradient_refresh();
 	last_battery_percent = -2;
 	last_battery_charging = -1;
 	if (jack_timer) {
@@ -1215,7 +1217,26 @@ void topbar_tint_on_screen(lv_obj_t *screen, bool on, lv_color_t bg, lv_color_t 
 	tint_apply();
 }
 
+// Keep the gradient scoped to Classic's titled page, not the shared overlays.
+static void page_title_gradient_refresh(void) {
+	if (!top_bar) return;
+	bool gradient = page_title_screen && tint_page == page_title_screen &&
+		!tint_held && !over_art && !theme_is_dark();
+	if (gradient) {
+		lv_obj_set_style_bg_color(top_bar, lv_color_hex(0xe8ecf1), 0);
+		lv_obj_set_style_bg_grad_color(top_bar, lv_color_hex(0xaeb7c2), 0);
+		lv_obj_set_style_bg_grad_dir(top_bar, LV_GRAD_DIR_VER, 0);
+	} else {
+		lv_obj_remove_local_style_prop(top_bar, LV_STYLE_BG_GRAD_COLOR, 0);
+		lv_obj_remove_local_style_prop(top_bar, LV_STYLE_BG_GRAD_DIR, 0);
+		if (!over_art && !(tint_screen && tint_page == tint_screen && !tint_held)) {
+			lv_obj_remove_local_style_prop(top_bar, LV_STYLE_BG_COLOR, 0);
+		}
+	}
+}
+
 static void page_title_refresh(void) {
+	page_title_gradient_refresh();
 	if (!page_title_label) return;
 	bool visible = page_title_screen && tint_page == page_title_screen && !tint_held && !over_art;
 	lv_obj_set_hidden(page_title_label, !visible);
