@@ -4,6 +4,7 @@
 #include "src/gui/shell/main_menu.h"
 #include "src/gui/shell/switcher.h"
 #include "src/gui/shell/topbar.h"
+#include "src/gui/shell/theme.h"
 #include "src/gui/settings/settings.h"
 #include "src/gui/library/medialist.h"
 #include "src/gui/library/playlistpage.h"
@@ -15,7 +16,7 @@
 #include <stdint.h>
 #include <string.h>
 
-static lv_obj_t *screen, *wheel, *viewport;
+static lv_obj_t *screen, *wheel, *viewport, *center, *marks[4];
 typedef struct {
     lv_obj_t *panel, *rows[6], *labels[6], *arrows[6];
 } menu_view_t;
@@ -61,18 +62,37 @@ static lv_obj_t *text(lv_obj_t *parent,const char *s,const lv_font_t *font,unsig
 }
 static void render(void) {
     menu_view_t *v=&views[active_view];
+    bool dark=theme_is_dark();
+    unsigned bg=dark?0x000000:0xffffff;
     topbar_set_page_title(screen,titles[page]);
     for(int i=0;i<6;i++) {
         bool visible=i<counts[page], active=i==selected[page];
         lv_obj_set_hidden(v->rows[i],!visible);
         if(!visible) continue;
         lv_label_set_text(v->labels[i],names[page][i]);
-        lv_obj_set_style_bg_color(v->rows[i],lv_color_hex(active?0x1769ca:0xffffff),0);
-        lv_obj_set_style_bg_grad_color(v->rows[i],lv_color_hex(active?0x084a9c:0xffffff),0);
+        lv_obj_set_style_bg_color(v->rows[i],lv_color_hex(active?0x1769ca:bg),0);
+        lv_obj_set_style_bg_grad_color(v->rows[i],lv_color_hex(active?0x084a9c:bg),0);
         lv_obj_set_style_bg_grad_dir(v->rows[i],active?LV_GRAD_DIR_VER:LV_GRAD_DIR_NONE,0);
-        lv_obj_set_style_text_color(v->labels[i],lv_color_hex(active?0xffffff:0x171717),0);
-        lv_obj_set_style_text_color(v->arrows[i],lv_color_hex(active?0xffffff:0x444444),0);
+        lv_obj_set_style_text_color(v->labels[i],lv_color_hex(active?0xffffff:(dark?0xececec:0x171717)),0);
+        lv_obj_set_style_text_color(v->arrows[i],lv_color_hex(active?0xffffff:(dark?0xaaaaaa:0x444444)),0);
     }
+}
+static void refresh_theme(void) {
+    bool dark=theme_is_dark();
+    lv_color_t bg=lv_color_hex(dark?0x000000:0xffffff);
+    lv_obj_set_style_bg_color(screen,lv_color_hex(dark?0x000000:0xc4c7cb),0);
+    lv_obj_set_style_bg_grad_color(screen,lv_color_hex(dark?0x000000:0x969ba0),0);
+    lv_obj_set_style_bg_grad_dir(screen,dark?LV_GRAD_DIR_NONE:LV_GRAD_DIR_HOR,0);
+    lv_obj_set_style_bg_color(viewport,bg,0);
+    for(int j=0;j<2;j++) lv_obj_set_style_bg_color(views[j].panel,bg,0);
+    lv_obj_set_style_bg_opa(wheel,dark?LV_OPA_TRANSP:LV_OPA_COVER,0);
+    lv_obj_set_style_border_color(wheel,lv_color_hex(dark?0x777777:0xb2b5b8),0);
+    lv_obj_set_style_bg_opa(center,dark?LV_OPA_TRANSP:LV_OPA_COVER,0);
+    lv_obj_set_style_border_color(center,lv_color_hex(dark?0x777777:0xa3a8ad),0);
+    lv_obj_set_style_border_width(center,dark?2:1,0);
+    lv_obj_set_style_border_opa(center,LV_OPA_COVER,0);
+    for(int i=0;i<4;i++) lv_obj_set_style_text_color(marks[i],lv_color_hex(dark?0xd0d0d0:0x777777),0);
+    render();
 }
 static void slide_x(void *obj,int32_t x) { lv_obj_set_x(obj,x); }
 static void finish_slide(lv_anim_t *a) {
@@ -244,16 +264,16 @@ void classic_init(gui_config_t *cfg) {
     lv_obj_set_clickable(wheel,true);
     // Keep tracking when the finger briefly moves outside the wheel.
     lv_obj_add_flag(wheel,LV_OBJ_FLAG_PRESS_LOCK);
-    lv_obj_t *center=box(wheel,d/2-d*32/200-2,d/2-d*32/200-2,d*32/100,d*32/100,0xbfc3c7,LV_RADIUS_CIRCLE);
+    center=box(wheel,d/2-d*32/200-2,d/2-d*32/200-2,d*32/100,d*32/100,0xbfc3c7,LV_RADIUS_CIRCLE);
     lv_obj_set_style_border_width(center,1,0);
     lv_obj_set_style_border_color(center,lv_color_hex(0xa3a8ad),0);
-    lv_obj_t *mark=text(wheel,"MENU",&font_ui_20_bold,0x777777);
+    lv_obj_t *mark=marks[0]=text(wheel,"MENU",&font_ui_20_bold,0x777777);
     lv_obj_align(mark,LV_ALIGN_TOP_MID,0,d/11);
-    mark=text(wheel,"|<<",&font_ui_24_bold,0x777777);
+    mark=marks[1]=text(wheel,"|<<",&font_ui_24_bold,0x777777);
     lv_obj_align(mark,LV_ALIGN_LEFT_MID,d/12,0);
-    mark=text(wheel,">>|",&font_ui_24_bold,0x777777);
+    mark=marks[2]=text(wheel,">>|",&font_ui_24_bold,0x777777);
     lv_obj_align(mark,LV_ALIGN_RIGHT_MID,-d/12,0);
-    mark=text(wheel,"> ||",&font_ui_24_bold,0x777777);
+    mark=marks[3]=text(wheel,"> ||",&font_ui_24_bold,0x777777);
     lv_obj_align(mark,LV_ALIGN_BOTTOM_MID,0,-d/11);
     lv_obj_add_event_cb(wheel,wheel_event,LV_EVENT_PRESSED,NULL);
     lv_obj_add_event_cb(wheel,wheel_event,LV_EVENT_PRESSING,NULL);
@@ -261,4 +281,6 @@ void classic_init(gui_config_t *cfg) {
     lv_obj_add_event_cb(wheel,wheel_event,LV_EVENT_PRESS_LOST,NULL);
     lv_obj_add_event_cb(screen,shown,LV_EVENT_SCREEN_LOADED,NULL);
     enter_page(0);
+    refresh_theme();
+    theme_register_refresh(refresh_theme);
 }
