@@ -495,7 +495,7 @@ static bool page_has_no_chevron(lv_obj_t *screen) {
 static void load_screen(lv_obj_t *target_screen) {
 	// Every page keeps the status bar. The player is not a page -- it slides
 	// over the top of one -- so nothing here has to make room for it.
-	topbar_set_hidden(classic_is_screen(target_screen));
+	topbar_set_hidden(false);
 
 	if (back_btn) {
 		// The scan pages have their own way out (cancel / OK) and must not be
