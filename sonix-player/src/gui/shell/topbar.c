@@ -107,6 +107,10 @@ static lv_obj_t *sonixlink_icon; // shown while a phone is driving the player
 static void refresh_play_icon(const device_state_t *state);
 static void refresh_sonixlink_icon(void);
 static lv_obj_t *clock_label;
+static lv_obj_t *page_title_label;
+static lv_obj_t *page_title_screen;
+static int saved_clock_pos = TOPBAR_CLOCK_CENTER;
+static void page_title_refresh(void);
 static lv_obj_t *bt_icon;   // bluetooth, leftmost of the right-hand group
 static lv_obj_t *wifi_icon; // wifi, between bluetooth and the charge percentage
 static lv_obj_t *container_left;  // volume group (and the clock, when "left")
@@ -730,11 +734,12 @@ static void timer_update_cb(lv_timer_t *timer) {
 // on the left, or last in the battery group on the right. Re-parenting is all it
 // takes, since the two side groups are flex rows and their layout absorbs it.
 void topbar_set_clock_position(int pos) {
+	saved_clock_pos = pos;
 	if (!clock_label) {
 		return;
 	}
 
-	if (pos == TOPBAR_CLOCK_HIDDEN) {
+	if (pos == TOPBAR_CLOCK_HIDDEN || (page_title_screen && tint_page == page_title_screen && !tint_held && !over_art && pos == TOPBAR_CLOCK_CENTER)) {
 		lv_obj_set_hidden(clock_label, true);
 		return;
 	}
@@ -1028,6 +1033,16 @@ void topbar_init(gui_config_t *cfg) {
 	topbar_refresh_clock();
 	topbar_set_clock_position((int)config_get_int("screen", "clock_pos", TOPBAR_CLOCK_CENTER));
 
+	page_title_label = lv_label_create(top_bar);
+	lv_obj_add_style(page_title_label, &theme_style_text, 0);
+	lv_obj_set_style_text_font(page_title_label, &font_ui_20_bold, 0);
+	lv_obj_set_style_text_align(page_title_label, LV_TEXT_ALIGN_CENTER, 0);
+	lv_label_set_long_mode(page_title_label, LV_LABEL_LONG_DOT);
+	lv_obj_set_width(page_title_label, cfg->screen_width / 3);
+	lv_obj_align(page_title_label, LV_ALIGN_CENTER, 0, 0);
+	lv_obj_set_clickable(page_title_label, false);
+	lv_obj_set_hidden(page_title_label, true);
+
 	// The tint's two styles, after the theme's so that they win over it; empty
 	// until a tinted page is shown (topbar_tint_on_screen).
 	lv_style_init(&tint_text_style);
@@ -1036,7 +1051,7 @@ void topbar_init(gui_config_t *cfg) {
 	for (size_t i = 0; i < sizeof(tinted_icons) / sizeof(tinted_icons[0]); i++) {
 		lv_obj_add_style(tinted_icons[i], &tint_icon_style, 0);
 	}
-	lv_obj_t *tinted_labels[] = {vol_label, bat_label, clock_label};
+	lv_obj_t *tinted_labels[] = {vol_label, bat_label, clock_label, page_title_label};
 	for (size_t i = 0; i < sizeof(tinted_labels) / sizeof(tinted_labels[0]); i++) {
 		lv_obj_add_style(tinted_labels[i], &tint_text_style, 0);
 	}
@@ -1182,6 +1197,7 @@ void topbar_set_over_artwork(bool on, bool blur) {
 	}
 	lv_obj_set_style_image_recolor(bat_shell, shell_color(last_battery_percent >= 0), 0);
 	last_battery_percent = -2;
+	page_title_refresh();
 }
 
 void topbar_tint_on_screen(lv_obj_t *screen, bool on, lv_color_t bg, lv_color_t ink) {
@@ -1199,9 +1215,28 @@ void topbar_tint_on_screen(lv_obj_t *screen, bool on, lv_color_t bg, lv_color_t 
 	tint_apply();
 }
 
+static void page_title_refresh(void) {
+	if (!page_title_label) return;
+	bool visible = page_title_screen && tint_page == page_title_screen && !tint_held && !over_art;
+	lv_obj_set_hidden(page_title_label, !visible);
+	topbar_set_clock_position(saved_clock_pos);
+}
+
+void topbar_set_page_title(lv_obj_t *screen, const char *title) {
+	if (!page_title_label) return;
+	if (title && screen) {
+		page_title_screen = screen;
+		lv_label_set_text(page_title_label, title);
+	} else if (page_title_screen == screen) {
+		page_title_screen = NULL;
+	}
+	page_title_refresh();
+}
+
 void topbar_page_shown(lv_obj_t *screen) {
 	tint_page = screen;
 	tint_apply();
+	page_title_refresh();
 }
 
 void topbar_tint_hold(bool held) {
@@ -1210,6 +1245,7 @@ void topbar_tint_hold(bool held) {
 	}
 	tint_held = held;
 	tint_apply();
+	page_title_refresh();
 }
 
 void topbar_bring_to_front(void) {
