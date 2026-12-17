@@ -1,4 +1,5 @@
 #include "gui.h"
+#include "src/gui/classic/classic.h"
 
 #include <pthread.h>
 #include <stdint.h>
@@ -881,5 +882,6 @@ void gui_init(gui_config_t *cfg) {
 		timeset_show();
 	}
 
-	switch_screen(main_menu_screen);
+	classic_init(cfg);
+	switch_screen(classic_enabled() ? classic_home() : main_menu_screen);
 }
