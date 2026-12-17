@@ -48,6 +48,9 @@ void topbar_tint_on_screen(lv_obj_t *screen, bool on, lv_color_t bg, lv_color_t 
 // is loaded.
 void topbar_page_shown(lv_obj_t *screen);
 
+// Optional page title in the center slot; NULL clears it for this screen.
+void topbar_set_page_title(lv_obj_t *screen, const char *title);
+
 // The control centre over the page: the bar is part of the sheet while it is
 // open, so it wears the theme's colours whatever the page under it is painted
 // in. Held from the moment the sheet starts coming down until it has gone, and
