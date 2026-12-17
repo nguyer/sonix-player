@@ -1,4 +1,5 @@
 #include "switcher.h"
+#include "src/gui/classic/classic.h"
 
 #include <stdio.h>
 
@@ -240,7 +241,7 @@ static void back_underlay_build(void) {
 	} else if (screen_history_len > 0) {
 		target = screen_history[screen_history_len - 1];
 	} else {
-		target = main_menu_screen;
+		target = classic_enabled() && classic_home() ? classic_home() : main_menu_screen;
 	}
 
 	if (target) {
@@ -449,7 +450,7 @@ void switch_screen(lv_obj_t *target_screen) {
 		if (back_goes_to_player()) {
 			player_return_screen = NULL;
 			lv_obj_t *previous = history_pop();
-			load_screen(previous ? previous : main_menu_screen);
+			load_screen(previous ? previous : (classic_enabled() && classic_home() ? classic_home() : main_menu_screen));
 		}
 		player_sheet_open(true);
 		return;
@@ -457,7 +458,8 @@ void switch_screen(lv_obj_t *target_screen) {
 
 	lv_obj_t *current = lv_screen_active();
 
-	if (target_screen == main_menu_screen) {
+	if (target_screen == main_menu_screen && classic_enabled() && classic_home()) target_screen = classic_home();
+	if (target_screen == main_menu_screen || classic_is_screen(target_screen)) {
 		screen_history_len = 0; // the menu is the root; nothing above it
 		player_return_screen = NULL;
 	} else if (current && current != target_screen) {
@@ -486,14 +488,14 @@ static lv_obj_t *chevron_hidden_on;
 // back to, the scan pages exit through their own buttons, and a page showing
 // a dialog with a close button already has its way out.
 static bool page_has_no_chevron(lv_obj_t *screen) {
-	return screen == main_menu_screen || screen == libraryscan_screen || screen == audiobookscan_screen ||
+	return classic_is_screen(screen) || screen == main_menu_screen || screen == libraryscan_screen || screen == audiobookscan_screen ||
 		   (screen && screen == chevron_hidden_on);
 }
 
 static void load_screen(lv_obj_t *target_screen) {
 	// Every page keeps the status bar. The player is not a page -- it slides
 	// over the top of one -- so nothing here has to make room for it.
-	topbar_set_hidden(false);
+	topbar_set_hidden(classic_is_screen(target_screen));
 
 	if (back_btn) {
 		// The scan pages have their own way out (cancel / OK) and must not be
@@ -647,13 +649,13 @@ void back_btn_cb(lv_event_t *e) {
 	if (back_goes_to_player()) {
 		player_return_screen = NULL;
 		lv_obj_t *previous = history_pop();
-		load_screen(previous ? previous : main_menu_screen);
+		load_screen(previous ? previous : (classic_enabled() && classic_home() ? classic_home() : main_menu_screen));
 		player_sheet_open(false);
 		return;
 	}
 
 	lv_obj_t *previous = history_pop();
-	load_screen(previous ? previous : main_menu_screen);
+	load_screen(previous ? previous : (classic_enabled() && classic_home() ? classic_home() : main_menu_screen));
 }
 
 void switch_screen_cb(lv_event_t *e) {
